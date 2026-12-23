@@ -1,0 +1,45 @@
+# Caret — marketplace listing.
+# Read by the marketplace from the default branch of this repo.
+# See the marketplace's sample/.marketplace/app-info.yaml for every field.
+
+name: Caret
+tagline: A GPU-accelerated terminal with command blocks and saved scripts.
+
+description: |
+  Caret is a terminal for macOS that keeps output easy to scan. Each command
+  gets its own block with a Copy button, a failed command turns the next
+  prompt red, and the working directory and git state sit in a bar above the
+  pane so the prompt stays clean.
+
+  Suggestions come from your own history, which stays in a file on your Mac.
+  Save shell snippets and SSH hosts, then run them from the sidebar or by
+  name.
+
+  Tabs, split panes, a tabs overview, a command palette and 16 light and dark
+  themes. Built with Rust and GPUI. No account and no telemetry.
+
+  Command blocks and the pane header need zsh. Caret writes saved scripts,
+  SSH hosts and PATH entries into marked blocks in your ~/.zshrc.
+
+category: Developer Tools
+
+supported_os:
+  - macos
+
+min_os:
+  macos: "13"
+
+developer: Prateek Thakur
+license: MIT
+website: https://github.com/prateekthakur272/caret
+support_url: https://github.com/prateekthakur272/caret/issues
+
+tags:
+  - terminal
+  - terminal-emulator
+  - developer-tools
+  - zsh
+  - ssh
+  - macos
+  - rust
+  - gpui
