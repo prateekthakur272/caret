@@ -1,0 +1,40 @@
+[package]
+name = "caret"
+version = "0.1.0"
+edition = "2024"
+description = "High-performance cross-platform GPU-accelerated interactive terminal emulator"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# UI & GPU Rendering
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
+
+# PTY & Transport
+portable-pty = "0.9.0"
+
+# Terminal Emulation
+alacritty_terminal = "0.26.0"
+
+# Async & Concurrency
+async-channel = "2.5.0"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+# Storage & Configuration
+rusqlite = "0.44.0"
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.2"
+dirs = "7.0"
+
+# Intelligence
+nucleo = "0.5.0"
+tree-sitter = "0.25"
+tree-sitter-bash = "0.25.1"
+
+# Error handling & logging
+anyhow = "1.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

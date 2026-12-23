@@ -1,0 +1,18 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Local editor & OS files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local Caret runtime/config artifacts (if generated in workspace)
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
