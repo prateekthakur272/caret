@@ -1,11 +1,13 @@
 //! Headless terminal engine — strictly free of any `gpui` imports.
 
 pub mod core;
+pub mod git;
 pub mod intel;
 pub mod shell;
 pub mod storage;
 pub mod transport;
 
+pub use git::GitStatus;
 #[allow(unused_imports)]
 pub use core::{
     CursorShape, CursorSnapshot, GridSnapshot, RenderCell, RenderColor, TerminalCore,

@@ -3,8 +3,10 @@
 use std::sync::Arc;
 
 use gpui::{
+    ScrollHandle,
     App, AppContext, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, actions, div, px, rgba,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Window, actions, div,
+    prelude::FluentBuilder, px, rgba,
 };
 
 actions!(
@@ -28,8 +30,10 @@ actions!(
     ]
 );
 
-use crate::engine::{CaretConfig, IntelEngine, PromptState, config_path};
+use crate::engine::{CaretConfig, GitStatus, IntelEngine, PromptState, config_path};
+use crate::ui::components::{Button, Kbd, ListRow, RADIUS};
 use crate::ui::element::TerminalElement;
+use crate::ui::icons::Icon;
 use crate::ui::popover::render_autocomplete_popover;
 use crate::ui::session::TerminalSession;
 use crate::ui::settings::{SettingsState, SettingsTab};
@@ -159,6 +163,24 @@ enum PaletteAction {
     OpenScriptsConfig,
     OpenSshConfig,
     ShowConfigPath,
+    Tool(ToolAction),
+}
+
+/// Commands offered by both the right toolbar and the command palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolAction {
+    ToggleWrap,
+    ScrollTop,
+    ScrollEnd,
+    CopyOutput,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    PreviousPrompt,
+    NextPrompt,
+    PageUp,
+    PageDown,
+    SelectAll,
 }
 
 struct PaletteItem {
@@ -204,6 +226,56 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::ToggleTabsGrid,
     },
     PaletteItem {
+        label: "Toggle Line Wrap",
+        shortcut: "⌘⇧L",
+        action: PaletteAction::Tool(ToolAction::ToggleWrap),
+    },
+    PaletteItem {
+        label: "Scroll to Top",
+        shortcut: "⌘Home",
+        action: PaletteAction::Tool(ToolAction::ScrollTop),
+    },
+    PaletteItem {
+        label: "Scroll to End",
+        shortcut: "⌘End",
+        action: PaletteAction::Tool(ToolAction::ScrollEnd),
+    },
+    PaletteItem {
+        label: "Copy Last Output",
+        shortcut: "⌘⇧C",
+        action: PaletteAction::Tool(ToolAction::CopyOutput),
+    },
+    PaletteItem {
+        label: "Increase Font Size",
+        shortcut: "⌘+",
+        action: PaletteAction::Tool(ToolAction::ZoomIn),
+    },
+    PaletteItem {
+        label: "Decrease Font Size",
+        shortcut: "⌘−",
+        action: PaletteAction::Tool(ToolAction::ZoomOut),
+    },
+    PaletteItem {
+        label: "Reset Font Size",
+        shortcut: "⌘0",
+        action: PaletteAction::Tool(ToolAction::ZoomReset),
+    },
+    PaletteItem {
+        label: "Previous Command",
+        shortcut: "⌘↑",
+        action: PaletteAction::Tool(ToolAction::PreviousPrompt),
+    },
+    PaletteItem {
+        label: "Next Command",
+        shortcut: "⌘↓",
+        action: PaletteAction::Tool(ToolAction::NextPrompt),
+    },
+    PaletteItem {
+        label: "Select All",
+        shortcut: "⌘A",
+        action: PaletteAction::Tool(ToolAction::SelectAll),
+    },
+    PaletteItem {
         label: "Manage PATH Exports (.zshrc)",
         shortcut: "⌘,",
         action: PaletteAction::OpenPathsConfig,
@@ -225,6 +297,85 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
 ];
 
+/// `path` with the home directory written as `~`.
+pub(crate) fn display_path(path: &std::path::Path) -> String {
+    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// Bar docked above a pane: working directory and git state.
+fn render_pane_header(
+    cwd: Option<&std::path::Path>,
+    git: Option<&GitStatus>,
+    active: bool,
+    t: AppTheme,
+) -> impl IntoElement {
+    let path = cwd.map_or_else(|| "shell".to_string(), display_path);
+    let mut bar = div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(12.0))
+        .w_full()
+        .h(px(26.0))
+        .px(px(10.0))
+        .bg(if active { t.surface_bg } else { t.chrome_bg })
+        .border_b_1()
+        .border_color(t.border_subtle)
+        .text_size(px(11.5))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_color(if active { t.text } else { t.text_muted })
+                .child(path),
+        );
+
+    if let Some(git) = git {
+        let mut info = div()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_color(t.git)
+                    .child(Icon::Branch.view(12.0, t.git))
+                    .child(git.branch.clone()),
+            );
+        for (mark, count, color) in [
+            ("↑", git.ahead, t.text_muted),
+            ("↓", git.behind, t.text_muted),
+            ("●", git.staged, t.success),
+            ("~", git.modified, t.warning),
+            ("?", git.untracked, t.text_dim),
+            ("!", git.conflicted, t.danger),
+        ] {
+            if count > 0 {
+                info = info.child(div().text_color(color).child(format!("{mark}{count}")));
+            }
+        }
+        if git.is_clean() {
+            info = info.child(div().text_color(t.success).child("✓"));
+        }
+        bar = bar.child(info);
+    }
+    bar
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "screenshots.rs"]
+mod screenshots;
+
 /// Top-level Caret application view.
 pub struct CaretWorkspace {
     pub(crate) config: CaretConfig,
@@ -239,10 +390,13 @@ pub struct CaretWorkspace {
     pub(crate) split_menu_open: bool,
     pub(crate) tabs_grid_open: bool,
     hovered_tab: Option<usize>,
-    hovered_tooltip: Option<(&'static str, &'static str, f32, bool)>, // (label, shortcut, top_px, is_right_rail)
     pub(crate) palette_open: bool,
     palette_query: String,
     palette_selected: usize,
+    pub(crate) palette_scroll: ScrollHandle,
+    pub(crate) sidebar_scroll: ScrollHandle,
+    pub(crate) grid_scroll: ScrollHandle,
+    pub(crate) history_scroll: ScrollHandle,
     pub(crate) settings: SettingsState,
     status_toast: Option<String>,
     last_saved_window_size: Option<(f32, f32)>,
@@ -269,10 +423,13 @@ impl CaretWorkspace {
             split_menu_open: false,
             tabs_grid_open: false,
             hovered_tab: None,
-            hovered_tooltip: None,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
+            palette_scroll: ScrollHandle::new(),
+            sidebar_scroll: ScrollHandle::new(),
+            grid_scroll: ScrollHandle::new(),
+            history_scroll: ScrollHandle::new(),
             settings: SettingsState::default(),
             status_toast: None,
             last_saved_window_size: Some(init_size),
@@ -303,6 +460,7 @@ impl CaretWorkspace {
         self.history_entries = crate::engine::HistoryStore::open_default()
             .and_then(|s| s.search(&self.history_query, 30))
             .unwrap_or_default();
+        self.history_scroll.set_offset(Default::default());
     }
 
     pub(crate) fn refocus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -374,11 +532,8 @@ impl CaretWorkspace {
     }
 
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cwd = self
-            .active_session()
-            .and_then(|s| s.read(cx).cwd().cloned())
-            .or_else(dirs::home_dir);
-        let session = self.spawn_session(cwd, cx);
+        // A new tab is a fresh start. Splits keep the current directory instead.
+        let session = self.spawn_session(dirs::home_dir(), cx);
         let pane_id = s_id(&session);
         let focus = session.read(cx).focus_handle().clone();
         self.tabs.push(Tab {
@@ -448,6 +603,192 @@ impl CaretWorkspace {
             .collect()
     }
 
+    fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab = index;
+        self.refocus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Move to the next or previous tab, wrapping around.
+    fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.tabs.len();
+        if count > 1 {
+            let step = if forward { 1 } else { count - 1 };
+            self.select_tab((self.active_tab + step) % count, window, cx);
+        }
+    }
+
+    /// Move to the next or previous split pane in the current tab.
+    fn cycle_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let mut panes = Vec::new();
+        tab.root.collect_sessions(&mut panes);
+        let Some(current) = panes.iter().position(|p| s_id(p) == tab.active_pane_id) else {
+            return;
+        };
+        let step = if forward { 1 } else { panes.len() - 1 };
+        tab.active_pane_id = s_id(&panes[(current + step) % panes.len()]);
+        self.refocus_active(window, cx);
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab < self.tabs.len() {
+            self.tabs.remove(self.active_tab);
+            self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
+            self.refocus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Terminal shortcuts that are not menu actions. Returns `true` when handled.
+    fn handle_terminal_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        cmd: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mods = &event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+
+        if mods.control && key == "tab" {
+            self.cycle_tab(!mods.shift, window, cx);
+            return true;
+        }
+        if mods.shift && !cmd && matches!(key, "pageup" | "pagedown") {
+            let tool = if key == "pageup" {
+                ToolAction::PageUp
+            } else {
+                ToolAction::PageDown
+            };
+            self.run_tool(tool, cx);
+            return true;
+        }
+        if !cmd {
+            return false;
+        }
+
+        // Shifted punctuation can arrive as either the base or the shifted key.
+        match (key, mods.shift) {
+            ("{", _) | ("[", true) => self.cycle_tab(false, window, cx),
+            ("}", _) | ("]", true) => self.cycle_tab(true, window, cx),
+            ("[", false) => self.cycle_pane(false, window, cx),
+            ("]", false) => self.cycle_pane(true, window, cx),
+            ("w", true) => self.close_tab(window, cx),
+            ("=" | "+", _) => self.run_tool(ToolAction::ZoomIn, cx),
+            ("-", false) => self.run_tool(ToolAction::ZoomOut, cx),
+            ("0", false) => self.run_tool(ToolAction::ZoomReset, cx),
+            ("up", false) => self.run_tool(ToolAction::PreviousPrompt, cx),
+            ("down", false) => self.run_tool(ToolAction::NextPrompt, cx),
+            ("home", _) => self.run_tool(ToolAction::ScrollTop, cx),
+            ("end", _) => self.run_tool(ToolAction::ScrollEnd, cx),
+            ("c", true) if cfg!(target_os = "macos") => {
+                self.run_tool(ToolAction::CopyOutput, cx)
+            }
+            ("l", true) => self.run_tool(ToolAction::ToggleWrap, cx),
+            ("a", false) => self.run_tool(ToolAction::SelectAll, cx),
+            // ⌘1–8 pick a tab, ⌘9 the last one.
+            (digit @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"), false) => {
+                let index = if digit == "9" {
+                    self.tabs.len().saturating_sub(1)
+                } else {
+                    digit.parse::<usize>().unwrap_or(1) - 1
+                };
+                if index < self.tabs.len() {
+                    self.select_tab(index, window, cx);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn run_tool(&mut self, tool: ToolAction, cx: &mut Context<Self>) {
+        match tool {
+            ToolAction::ZoomIn | ToolAction::ZoomOut | ToolAction::ZoomReset => {
+                let size = match tool {
+                    ToolAction::ZoomIn => self.config.font.size + 1.0,
+                    ToolAction::ZoomOut => self.config.font.size - 1.0,
+                    _ => crate::engine::FontConfig::default().size,
+                };
+                self.config.font.size = size.clamp(9.0, 28.0);
+                self.status_toast = Some(match self.config.save() {
+                    Ok(_) => format!("font size {}", self.config.font.size),
+                    Err(err) => format!("failed to save font size: {err}"),
+                });
+                self.apply_font_to_sessions(cx);
+            }
+            _ => {
+                let Some(session) = self.active_session() else {
+                    return;
+                };
+                let toast = session.update(cx, |s, cx| {
+                    cx.notify();
+                    match tool {
+                        ToolAction::ToggleWrap => {
+                            s.toggle_wrap();
+                            Some(if s.wraps() {
+                                "line wrap on"
+                            } else {
+                                "line wrap off · scroll sideways for long lines"
+                            })
+                        }
+                        ToolAction::ScrollTop => {
+                            s.scroll_to_top();
+                            None
+                        }
+                        ToolAction::ScrollEnd => {
+                            s.scroll_to_end();
+                            None
+                        }
+                        ToolAction::CopyOutput => Some(match s.last_command_output() {
+                            Some(output) => {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(output));
+                                "copied last output"
+                            }
+                            None => "no output to copy",
+                        }),
+                        ToolAction::PreviousPrompt | ToolAction::NextPrompt => {
+                            s.jump_to_prompt(tool == ToolAction::PreviousPrompt);
+                            None
+                        }
+                        ToolAction::PageUp | ToolAction::PageDown => {
+                            s.scroll_page(tool == ToolAction::PageUp);
+                            None
+                        }
+                        ToolAction::SelectAll => {
+                            s.select_all();
+                            None
+                        }
+                        ToolAction::ZoomIn | ToolAction::ZoomOut | ToolAction::ZoomReset => None,
+                    }
+                });
+                if let Some(toast) = toast {
+                    self.status_toast = Some(toast.to_string());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Open sessions hold their own config, so font changes are pushed to them.
+    pub(crate) fn apply_font_to_sessions(&mut self, cx: &mut Context<Self>) {
+        let mut sessions = Vec::new();
+        for tab in &self.tabs {
+            tab.root.collect_sessions(&mut sessions);
+        }
+        for session in sessions {
+            let font = self.config.font.clone();
+            session.update(cx, |s, cx| {
+                s.set_font(font);
+                cx.notify();
+            });
+        }
+    }
+
     fn execute_palette_action(
         &mut self,
         action: PaletteAction,
@@ -489,6 +830,7 @@ impl CaretWorkspace {
                 cx.notify();
                 return;
             }
+            PaletteAction::Tool(tool) => self.run_tool(tool, cx),
             PaletteAction::ShowConfigPath => {
                 self.status_toast = Some(format!("config: {}", config_path().display()));
             }
@@ -608,6 +950,7 @@ impl CaretWorkspace {
                 }
                 "down" if !items.is_empty() => {
                     self.palette_selected = (self.palette_selected + 1) % items.len();
+                    self.palette_scroll.scroll_to_item(self.palette_selected);
                     cx.notify();
                 }
                 "up" if !items.is_empty() => {
@@ -616,6 +959,7 @@ impl CaretWorkspace {
                     } else {
                         self.palette_selected - 1
                     };
+                    self.palette_scroll.scroll_to_item(self.palette_selected);
                     cx.notify();
                 }
                 "enter" => {
@@ -627,12 +971,14 @@ impl CaretWorkspace {
                 "backspace" => {
                     self.palette_query.pop();
                     self.palette_selected = 0;
+                    self.palette_scroll.scroll_to_item(0);
                     cx.notify();
                 }
                 _ => {
                     if let Some(ch) = &event.keystroke.key_char {
                         self.palette_query.push_str(ch);
                         self.palette_selected = 0;
+                        self.palette_scroll.scroll_to_item(0);
                         cx.notify();
                     }
                 }
@@ -675,20 +1021,8 @@ impl CaretWorkspace {
             self.close_active_pane(window, cx);
             return;
         }
-        if cmd && !mods.shift && key.len() == 1 {
-            let b = key.as_bytes()[0];
-            if (b'1'..=b'9').contains(&b) {
-                let target = (b - b'1') as usize;
-                if target < self.tabs.len() {
-                    self.active_tab = target;
-                    if let Some(active) = self.active_session() {
-                        let focus = active.read(cx).focus_handle().clone();
-                        focus.focus(window, cx);
-                    }
-                    cx.notify();
-                    return;
-                }
-            }
+        if self.handle_terminal_shortcut(event, cmd, window, cx) {
+            return;
         }
 
         // Forward all other keys to the active terminal session
@@ -777,7 +1111,8 @@ impl CaretWorkspace {
                     metrics_cell,
                     copy_regions_cell,
                     on_resize,
-                );
+                )
+                .scrolled_to(session_entity.read(cx).h_offset());
 
                 let s_click = session_entity.clone();
                 let s_move = session_entity.clone();
@@ -787,7 +1122,8 @@ impl CaretWorkspace {
                 let mut container = div()
                     .relative()
                     .flex_1()
-                    .size_full()
+                    .w_full()
+                    .min_h_0()
                     .overflow_hidden()
                     .border_1()
                     .border_color(border_color)
@@ -830,7 +1166,26 @@ impl CaretWorkspace {
                     container = container.child(popover);
                 }
 
-                container.into_any_element()
+                let session = session_entity.read(cx);
+                let header = render_pane_header(
+                    session.cwd().map(|p| p.as_path()),
+                    session.git(),
+                    is_active,
+                    t_pane,
+                );
+
+                // The header sits outside `container`, so pane-local coordinates
+                // (popover, mouse, grid size) are unaffected by it.
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(header)
+                    .child(container)
+                    .into_any_element()
             }
             PaneNode::Split {
                 axis,
@@ -867,64 +1222,16 @@ impl CaretWorkspace {
             .border_b_1()
             .border_color(t.border_subtle);
 
-        let toolbar_btn = |id: &'static str, label: &'static str, active: bool| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(26.0))
-                .px(px(9.0))
-                .rounded(px(6.0))
-                .bg(if active { t.accent_soft } else { t.surface_bg })
-                .border_1()
-                .border_color(if active { t.accent } else { t.border })
-                .text_size(px(11.0))
-                .text_color(if active { t.accent } else { t.text_muted })
-                .hover(|s| s.bg(t.surface_hover).border_color(t.accent).text_color(t.text))
-                .child(label)
-        };
-
         // Left-side sidebar icon button (next to macOS traffic lights)
         bar = bar.child(
-            div()
-                .id("sidebar-btn")
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(26.0))
-                .h(px(26.0))
-                .rounded(px(6.0))
-                .bg(if self.sidebar_open {
-                    t.accent_soft
-                } else {
-                    t.surface_bg
-                })
-                .border_1()
-                .border_color(if self.sidebar_open {
-                    t.accent
-                } else {
-                    t.border
-                })
-                .text_size(px(13.0))
-                .text_color(if self.sidebar_open {
-                    t.accent
-                } else {
-                    t.text_muted
-                })
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.hovered_tooltip = Some(("Toggle Sidebar", "⌘B", 42.0, false));
-                    } else if this.hovered_tooltip.is_some_and(|t| t.0 == "Toggle Sidebar") {
-                        this.hovered_tooltip = None;
-                    }
-                    cx.notify();
-                }))
+            Button::icon("sidebar-btn", Icon::Sidebar, t)
+                .selected(self.sidebar_open)
+                .tooltip("Toggle sidebar")
+                .shortcut("⌘B")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.sidebar_open = !this.sidebar_open;
                     cx.notify();
-                }))
-                .child("◧"),
+                })),
         );
 
         // Right-side IDE toolbar (with draggable / double-click-to-zoom spacer)
@@ -949,14 +1256,15 @@ impl CaretWorkspace {
                     .items_center()
                     .gap(px(4.0))
                     .child(
-                        toolbar_btn("palette-btn", "⌘⇧P", self.palette_open).on_click(
-                            cx.listener(|this, _, _, cx| {
+                        Button::new("palette-btn", "⌘⇧P", t)
+                            .shortcut_label()
+                            .selected(self.palette_open)
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.palette_open = !this.palette_open;
                                 this.palette_query.clear();
                                 this.palette_selected = 0;
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     ),
             );
 
@@ -965,304 +1273,151 @@ impl CaretWorkspace {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.app_theme();
-        let section_label = |title: &'static str| {
-            div()
-                .text_size(px(10.0))
-                .text_color(t.text_dim)
-                .px(px(6.0))
-                .pb(px(4.0))
-                .child(title)
-        };
-
-        // TABS section (vertical sidebar tabs)
-        let mut tabs_section = div().flex().flex_col().gap(px(3.0)).child(
+        let section = |title: &'static str| {
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(section_label("TABS"))
-                .child(
-                    div()
-                        .id("sb-new-tab-top")
-                        .px(px(5.0))
-                        .rounded(px(3.0))
-                        .text_size(px(10.0))
-                        .text_color(self.app_theme().accent)
-                        .hover(|s| s.bg(self.app_theme().accent_soft).text_color(self.app_theme().accent))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.new_tab(window, cx);
-                        }))
-                        .child("+ New"),
-                ),
-        );
+                .px(px(10.0))
+                .pb(px(2.0))
+                .child(div().text_size(px(10.0)).text_color(t.text_dim).child(title))
+        };
+        let empty = |text: &'static str| {
+            div()
+                .px(px(10.0))
+                .py(px(3.0))
+                .text_size(px(11.0))
+                .text_color(t.text_dim)
+                .child(text)
+        };
+
+        // TABS section (vertical sidebar tabs)
+        let mut tabs_section = div().flex().flex_col().child(section("TABS").child(
+            Button::icon("sb-new-tab-top", Icon::Plus, t)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.new_tab(window, cx);
+                })),
+        ));
 
         for (idx, tab) in self.tabs.iter().enumerate() {
-            let is_active = idx == self.active_tab;
-            let is_hovered = self.hovered_tab == Some(idx);
             let title = tab
                 .root
                 .find_session(tab.active_pane_id)
                 .map(|s| s.read(cx).tab_title())
                 .unwrap_or_else(|| "shell".to_string());
 
-            tabs_section = tabs_section.child(
-                div()
-                    .id(("sb-tab", idx))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(if is_active {
-                        t.surface_active
-                    } else {
-                        gpui::Hsla::from(rgba(0x00000000)).into()
-                    })
-                    .border_1()
-                    .border_color(if is_active {
-                        t.accent
-                    } else {
-                        gpui::Hsla::from(rgba(0x00000000)).into()
-                    })
-                    .hover(|s| s.bg(t.surface_hover))
-                    .text_size(px(12.0))
-                    .text_color(if is_active {
-                        t.text
-                    } else {
-                        t.text_muted
-                    })
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        if *hovered {
-                            this.hovered_tab = Some(idx);
-                        } else if this.hovered_tab == Some(idx) {
-                            this.hovered_tab = None;
-                        }
-                        cx.notify();
-                    }))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.active_tab = idx;
-                        if let Some(active) = this.active_session() {
-                            let focus = active.read(cx).focus_handle().clone();
-                            focus.focus(window, cx);
-                        }
-                        cx.notify();
-                    }))
-                    .child(title)
-                    .child(
-                        div()
-                            .id(("sb-tab-close", idx))
-                            .px(px(3.0))
-                            .rounded(px(3.0))
-                            .text_size(px(11.0))
-                            .text_color(if is_hovered {
-                                self.app_theme().text_muted
-                            } else {
-                                gpui::Hsla::from(rgba(0x00000000))
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.active_tab = idx;
-                                this.close_active_pane(window, cx);
-                            }))
-                            .child(if is_hovered { "×" } else { "" }),
-                    ),
-            );
+            let row = ListRow::new(("sb-tab", idx), title, t)
+                .glyph(format!("{}", idx + 1), t.text_dim)
+                .selected(idx == self.active_tab)
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.hovered_tab = Some(idx);
+                    } else if this.hovered_tab == Some(idx) {
+                        this.hovered_tab = None;
+                    }
+                    cx.notify();
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.active_tab = idx;
+                    if let Some(active) = this.active_session() {
+                        let focus = active.read(cx).focus_handle().clone();
+                        focus.focus(window, cx);
+                    }
+                    cx.notify();
+                }))
+                // Always laid out, so hovering only reveals it and nothing shifts.
+                .trailing(
+                    div()
+                        .when(self.hovered_tab != Some(idx), |el| el.invisible())
+                        .child(
+                            Button::icon(("sb-tab-close", idx), Icon::Close, t)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    // Keep the row's own click from reselecting a closed tab.
+                                    cx.stop_propagation();
+                                    this.active_tab = idx;
+                                    this.close_active_pane(window, cx);
+                                })),
+                        ),
+                );
+            tabs_section = tabs_section.child(row);
         }
 
         // SCRIPTS section
-        let mut scripts_section = div().flex().flex_col().gap(px(2.0)).child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(section_label("SCRIPTS"))
-                .child(
-                    div()
-                        .id("sb-new-script")
-                        .px(px(5.0))
-                        .rounded(px(3.0))
-                        .text_size(px(10.0))
-                        .text_color(self.app_theme().accent)
-                        .hover(|s| s.bg(self.app_theme().accent_soft).text_color(self.app_theme().accent))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_settings(SettingsTab::Scripts, cx);
-                        }))
-                        .child("+ New"),
-                ),
-        );
+        let mut scripts_section = div().flex().flex_col().child(section("SCRIPTS").child(
+            Button::icon("sb-new-script", Icon::Plus, t)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_settings(SettingsTab::Scripts, cx);
+                })),
+        ));
 
         if self.config.scripts.is_empty() {
+            scripts_section = scripts_section.child(empty("No scripts yet"));
+        }
+        for (idx, script) in self.config.scripts.iter().enumerate() {
+            let cmd = script.command.clone();
             scripts_section = scripts_section.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(self.app_theme().text_dim)
-                    .child("No scripts yet"),
+                ListRow::new(("sb-script", idx), script.name.clone(), t)
+                    .icon(Icon::Play, t.cyan)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(session) = this.active_session() {
+                            let line = format!("{}\r", cmd.trim());
+                            session.update(cx, |s, cx| {
+                                s.send_bytes(line.as_bytes());
+                                cx.notify();
+                            });
+                        }
+                        this.refocus_active(window, cx);
+                        cx.notify();
+                    })),
             );
-        } else {
-            for (idx, script) in self.config.scripts.iter().enumerate() {
-                let cmd = script.command.clone();
-                scripts_section = scripts_section.child(
-                    div()
-                        .id(("sb-script", idx))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded(px(4.0))
-                        .bg(self.app_theme().surface_bg)
-                        .border_1()
-                        .border_color(self.app_theme().border_subtle)
-                        .text_size(px(11.5))
-                        .text_color(self.app_theme().accent)
-                        .hover(|s| s.bg(self.app_theme().surface_hover).border_color(self.app_theme().border))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(session) = this.active_session() {
-                                let line = format!("{}\r", cmd.trim());
-                                session.update(cx, |s, cx| {
-                                    s.send_bytes(line.as_bytes());
-                                    cx.notify();
-                                });
-                            }
-                            this.refocus_active(window, cx);
-                            cx.notify();
-                        }))
-                        .child(script.name.clone())
-                        .child(div().text_size(px(10.0)).text_color(self.app_theme().accent).child("▶")),
-                );
-            }
         }
 
         // SSH quick-connect section
-        let mut ssh_section = div().flex().flex_col().gap(px(3.0)).child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(section_label("SSH"))
-                .child(
-                    div()
-                        .id("sb-new-ssh")
-                        .px(px(5.0))
-                        .rounded(px(3.0))
-                        .text_size(px(10.0))
-                        .text_color(self.app_theme().accent)
-                        .hover(|s| s.bg(self.app_theme().accent_soft).text_color(self.app_theme().accent))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_settings(SettingsTab::Ssh, cx);
-                        }))
-                        .child("+ New"),
-                ),
-        );
+        let mut ssh_section = div().flex().flex_col().child(section("SSH").child(
+            Button::icon("sb-new-ssh", Icon::Plus, t)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_settings(SettingsTab::Ssh, cx);
+                })),
+        ));
 
         if self.config.ssh_hosts.is_empty() {
+            ssh_section = ssh_section.child(empty("No hosts yet"));
+        }
+        for (idx, host) in self.config.ssh_hosts.iter().enumerate() {
+            let entry_conn = host.clone();
             ssh_section = ssh_section.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(self.app_theme().text_dim)
-                    .child("No hosts yet"),
+                ListRow::new(("sb-ssh", idx), host.name.clone(), t)
+                    .icon(Icon::Ssh, t.warning)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.connect_ssh(entry_conn.clone(), window, cx);
+                    })),
             );
-        } else {
-            for (idx, host) in self.config.ssh_hosts.iter().enumerate() {
-                let entry_conn = host.clone();
-                ssh_section = ssh_section.child(
-                    div()
-                        .id(("sb-ssh", idx))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded(px(4.0))
-                        .bg(self.app_theme().surface_bg)
-                        .border_1()
-                        .border_color(self.app_theme().border_subtle)
-                        .text_size(px(11.5))
-                        .text_color(self.app_theme().accent)
-                        .hover(|s| s.bg(self.app_theme().surface_hover).border_color(self.app_theme().border))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.connect_ssh(entry_conn.clone(), window, cx);
-                        }))
-                        .child(host.name.clone())
-                        .child(div().text_size(px(10.0)).text_color(self.app_theme().text_muted).child("↗")),
-                );
-            }
         }
 
         // Bottom-docked sidebar footer: New Tab & Settings
         let docked_footer = div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .pt(px(10.0))
+            .pt(px(6.0))
             .border_t_1()
             .border_color(t.border_subtle)
             .child(
-                div()
-                    .id("sb-dock-new-tab")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(t.surface_bg)
-                    .border_1()
-                    .border_color(t.border)
-                    .text_size(px(12.0))
-                    .text_color(t.text)
-                    .hover(|s| s.bg(t.surface_hover).border_color(t.accent))
+                ListRow::new("sb-dock-new-tab", "New tab", t)
+                    .icon(Icon::Plus, t.text_dim)
+                    .trailing(Kbd::new("⌘T", t))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.new_tab(window, cx);
-                    }))
-                    .child("+ New Tab")
-                    .child(div().text_size(px(10.0)).text_color(t.text_muted).child("⌘T")),
+                    })),
             )
             .child(
-                div()
-                    .id("sb-dock-settings")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(if self.settings.open {
-                        t.accent_soft
-                    } else {
-                        gpui::Hsla::from(rgba(0x00000000)).into()
-                    })
-                    .border_1()
-                    .border_color(if self.settings.open {
-                        t.accent
-                    } else {
-                        gpui::Hsla::from(rgba(0x00000000)).into()
-                    })
-                    .text_size(px(12.0))
-                    .text_color(if self.settings.open {
-                        t.accent
-                    } else {
-                        t.text_muted
-                    })
-                    .hover(|s| s.bg(t.surface_hover).text_color(t.text))
+                ListRow::new("sb-dock-settings", "Settings", t)
+                    .icon(Icon::Settings, t.text_dim)
+                    .trailing(Kbd::new("⌘,", t))
+                    .selected(self.settings.open)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_settings(SettingsTab::Paths, cx);
-                    }))
-                    .child("Settings")
-                    .child(div().text_size(px(10.0)).text_color(t.text_dim).child("⌘,")),
+                    })),
             );
 
         div()
@@ -1270,15 +1425,26 @@ impl CaretWorkspace {
             .h_full()
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .p(px(10.0))
+            .gap(px(12.0))
+            .py(px(8.0))
             .bg(t.chrome_bg)
             .border_r_1()
             .border_color(t.border_subtle)
-            .child(tabs_section)
-            .child(scripts_section)
-            .child(ssh_section)
-            .child(div().flex_1())
+            .child(
+                // The lists scroll together; the footer stays docked.
+                div()
+                    .id("sb-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .gap(px(12.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.sidebar_scroll)
+                    .child(tabs_section)
+                    .child(scripts_section)
+                    .child(ssh_section),
+            )
             .child(docked_footer)
     }
 
@@ -1289,137 +1455,108 @@ impl CaretWorkspace {
             self.history_query.clone()
         };
 
+        let t = self.app_theme();
+        // `min_h_0` lets the list be shorter than its rows, so it can scroll.
         let mut list = div()
+            .id("hp-list")
+            .track_scroll(&self.history_scroll)
             .flex()
             .flex_col()
-            .gap(px(5.0))
             .flex_1()
-            .overflow_hidden();
+            .min_h_0()
+            .overflow_y_scroll();
 
         if self.history_entries.is_empty() {
             list = list.child(
                 div()
-                    .px(px(8.0))
+                    .px(px(10.0))
                     .py(px(10.0))
                     .text_size(px(11.5))
-                    .text_color(self.app_theme().text_dim)
+                    .text_color(t.text_dim)
                     .child("No history entries found."),
             );
-        } else {
-            for (idx, entry) in self.history_entries.iter().enumerate() {
-                let cmd_run = entry.command.clone();
-                let cmd_copy = entry.command.clone();
-                let exit_badge = entry.exit_code.map(|code| {
-                    let ok = code == 0;
-                    div()
-                        .px(px(4.5))
-                        .py(px(0.5))
-                        .rounded_full()
-                        .bg(if ok { self.app_theme().surface_bg } else { self.app_theme().surface_hover })
-                        .text_size(px(9.5))
-                        .text_color(if ok { self.app_theme().success } else { self.app_theme().danger })
-                        .child(format!("{code}"))
-                });
+        }
+        for (idx, entry) in self.history_entries.iter().enumerate() {
+            let cmd_run = entry.command.clone();
+            let cmd_copy = entry.command.clone();
+            let (glyph, color) = match entry.exit_code {
+                Some(0) => ("✓", t.success),
+                Some(_) => ("✗", t.danger),
+                None => ("·", t.text_dim),
+            };
 
-                let mut meta = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0));
-                let mut left_meta = div().flex().flex_row().items_center().gap(px(5.0));
-                if let Some(badge) = exit_badge {
-                    left_meta = left_meta.child(badge);
-                }
-                if let Some(cwd) = &entry.cwd {
-                    let short = std::path::Path::new(cwd)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(cwd.as_str())
-                        .to_string();
-                    left_meta = left_meta.child(
-                        div().text_size(px(10.0)).text_color(self.app_theme().text_dim).child(short),
-                    );
-                }
-                meta = meta.child(left_meta).child(
+            let mut context = Vec::new();
+            if let Some(code) = entry.exit_code.filter(|&code| code != 0) {
+                context.push(format!("exit {code}"));
+            }
+            if let Some(cwd) = &entry.cwd {
+                let short = std::path::Path::new(cwd)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(cwd.as_str());
+                context.push(short.to_string());
+            }
+
+            let actions = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(t.text_dim)
+                        .child(context.join(" · ")),
+                )
+                .child(
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(4.0))
                         .child(
-                            div()
-                                .id(("hp-run", idx))
-                                .px(px(6.0))
-                                .py(px(1.5))
-                                .rounded(px(4.0))
-                                .bg(self.app_theme().accent_soft)
-                                .text_size(px(10.0))
-                                .text_color(self.app_theme().accent)
-                                .hover(|s| s.bg(self.app_theme().surface_active))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let line = format!("{}\r", cmd_run.trim());
-                                    if let Some(session) = this.active_session() {
-                                        session.update(cx, |s, cx| {
-                                            s.send_bytes(line.as_bytes());
-                                            cx.notify();
-                                        });
-                                    }
-                                    this.refocus_active(window, cx);
-                                    cx.notify();
-                                }))
-                                .child("▶ Run"),
+                            Button::icon(("hp-run", idx), Icon::Play, t)
+                                .tint(t.success)
+                                .tooltip("Run")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let line = format!("{}\r", cmd_run.trim());
+                                if let Some(session) = this.active_session() {
+                                    session.update(cx, |s, cx| {
+                                        s.send_bytes(line.as_bytes());
+                                        cx.notify();
+                                    });
+                                }
+                                this.refocus_active(window, cx);
+                                cx.notify();
+                            })),
                         )
                         .child(
-                            div()
-                                .id(("hp-copy", idx))
-                                .px(px(6.0))
-                                .py(px(1.5))
-                                .rounded(px(4.0))
-                                .bg(self.app_theme().surface_bg)
-                                .text_size(px(10.0))
-                                .text_color(self.app_theme().text_muted)
-                                .hover(|s| s.bg(self.app_theme().border).text_color(self.app_theme().text))
+                            Button::icon(("hp-copy", idx), Icon::Copy, t)
+                                .tooltip("Copy")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                         cmd_copy.clone(),
                                     ));
                                     this.status_toast = Some("copied command".to_string());
                                     cx.notify();
-                                }))
-                                .child("Copy"),
+                                })),
                         ),
                 );
 
-                list = list.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .p(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(self.app_theme().surface_bg)
-                        .border_1()
-                        .border_color(self.app_theme().border_subtle)
-                        .hover(|s| s.border_color(self.app_theme().border))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(self.app_theme().text)
-                                .child(entry.command.clone()),
-                        )
-                        .child(meta),
-                );
-            }
+            list = list.child(
+                ListRow::new(("hp-row", idx), entry.command.clone(), t)
+                    .glyph(glyph, color)
+                    .detail(actions),
+            );
         }
 
         let t = self.app_theme();
         div()
             .w(px(268.0))
             .h_full()
+            .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .p(px(10.0))
+            .gap(px(8.0))
+            .py(px(10.0))
             .bg(t.chrome_bg)
             .border_l_1()
             .border_color(t.border_subtle)
@@ -1429,6 +1566,7 @@ impl CaretWorkspace {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .px(px(10.0))
                     .child(
                         div()
                             .text_size(px(10.5))
@@ -1436,27 +1574,20 @@ impl CaretWorkspace {
                             .child("HISTORY"),
                     )
                     .child(
-                        div()
-                            .id("hp-close")
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .text_size(px(11.0))
-                            .text_color(self.app_theme().text_muted)
-                            .hover(|s| s.bg(self.app_theme().border).text_color(self.app_theme().text))
+                        Button::icon("hp-close", Icon::Close, t)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.history_open = false;
                                 this.refocus_active(window, cx);
                                 cx.notify();
-                            }))
-                            .child("×"),
+                            })),
                     ),
             )
             .child(
                 div()
+                    .mx(px(10.0))
                     .px(px(9.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
+                    .py(px(5.0))
+                    .rounded(px(RADIUS))
                     .bg(self.app_theme().canvas_bg)
                     .border_1()
                     .border_color(self.app_theme().accent)
@@ -1471,174 +1602,50 @@ impl CaretWorkspace {
             .child(list)
     }
 
+    /// The right toolbar: icon groups split by rules, with the panel toggles pinned below.
     fn render_right_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.app_theme();
-        let hovered_label = self.hovered_tooltip.map(|t| t.0);
-        let icon_color = |active: bool, is_hov: bool| {
-            if active {
-                t.accent
-            } else if is_hov {
-                t.text
-            } else {
-                t.text_muted
-            }
-        };
+        let wraps = self
+            .active_session()
+            .is_none_or(|session| session.read(cx).wraps());
 
-        let icon_btn = |id: &'static str,
-                        content: gpui::AnyElement,
-                        active: bool,
-                        label: &'static str,
-                        shortcut: &'static str,
-                        top_px: f32| {
-            let is_hov = hovered_label == Some(label);
+        let group = || {
             div()
-                .id(id)
-                .w(px(28.0))
-                .h(px(28.0))
                 .flex()
+                .flex_col()
+                .flex_shrink_0()
                 .items_center()
-                .justify_center()
-                .rounded(px(6.0))
-                .bg(if active {
-                    self.app_theme().accent_soft
-                } else if is_hov {
-                    self.app_theme().surface_hover
-                } else {
-                    gpui::Hsla::from(rgba(0x00000000))
-                })
-                .border_1()
-                .border_color(if active {
-                    self.app_theme().accent
-                } else if is_hov {
-                    self.app_theme().border
-                } else {
-                    gpui::Hsla::from(rgba(0x00000000))
-                })
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.hovered_tooltip = Some((label, shortcut, top_px, true));
-                    } else if this.hovered_tooltip.is_some_and(|t| t.0 == label) {
-                        this.hovered_tooltip = None;
-                    }
-                    cx.notify();
-                }))
-                .child(content)
+                .w_full()
+                .gap(px(2.0))
+                .py(px(6.0))
+                .border_color(t.border)
+        };
+        let button = |id: &'static str, icon: Icon, name: &'static str| {
+            Button::icon(id, icon, t).large().tooltip(name)
+        };
+        let tool = |id: &'static str,
+                    icon: Icon,
+                    name: &'static str,
+                    shortcut: &'static str,
+                    action: ToolAction| {
+            let mut button = button(id, icon, name).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.run_tool(action, cx);
+                    this.refocus_active(window, cx);
+                },
+            ));
+            if !shortcut.is_empty() {
+                button = button.shortcut(shortcut);
+            }
+            button
         };
 
-        // Crisp 2×2 vector grid icon for Tabs Grid
-        let c_tabs = icon_color(self.tabs_grid_open, hovered_label == Some("Tabs Grid"));
-        let tabs_icon = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
+        let layout = group()
+            .border_b_1()
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(2.0))
-                    .child(div().w(px(5.0)).h(px(5.0)).rounded(px(1.2)).border_1().border_color(c_tabs))
-                    .child(div().w(px(5.0)).h(px(5.0)).rounded(px(1.2)).border_1().border_color(c_tabs)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(2.0))
-                    .child(div().w(px(5.0)).h(px(5.0)).rounded(px(1.2)).border_1().border_color(c_tabs))
-                    .child(div().w(px(5.0)).h(px(5.0)).rounded(px(1.2)).border_1().border_color(c_tabs)),
-            )
-            .into_any_element();
-
-        // Crisp vertical split-pane vector icon (side-by-side)
-        let c_sr = icon_color(false, hovered_label == Some("Split Right"));
-        let split_right_icon = div()
-            .w(px(13.5))
-            .h(px(12.5))
-            .rounded(px(2.0))
-            .border_1()
-            .border_color(c_sr)
-            .flex()
-            .flex_row()
-            .child(div().flex_1().h_full().border_r_1().border_color(c_sr))
-            .child(div().flex_1().h_full())
-            .into_any_element();
-
-        // Crisp horizontal split-pane vector icon (top/bottom)
-        let c_sd = icon_color(false, hovered_label == Some("Split Down"));
-        let split_down_icon = div()
-            .w(px(13.5))
-            .h(px(12.5))
-            .rounded(px(2.0))
-            .border_1()
-            .border_color(c_sd)
-            .flex()
-            .flex_col()
-            .child(div().flex_1().w_full().border_b_1().border_color(c_sd))
-            .child(div().flex_1().w_full())
-            .into_any_element();
-
-        // Crisp clear-lines vector icon
-        let c_cl = icon_color(false, hovered_label == Some("Clear Screen"));
-        let clear_icon = div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(px(2.5))
-            .child(div().w(px(12.0)).h(px(1.3)).rounded_full().bg(c_cl))
-            .child(div().w(px(8.5)).h(px(1.3)).rounded_full().bg(c_cl))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(1.5))
-                    .child(div().w(px(6.0)).h(px(1.3)).rounded_full().bg(c_cl))
-                    .child(div().text_size(px(8.0)).text_color(c_cl).child("×")),
-            )
-            .into_any_element();
-
-        // Crisp clock vector icon for History
-        let c_hi = icon_color(self.history_open, hovered_label == Some("History"));
-        let history_icon = div()
-            .w(px(13.5))
-            .h(px(13.5))
-            .rounded_full()
-            .border_1()
-            .border_color(c_hi)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .child(div().w(px(1.3)).h(px(4.2)).bg(c_hi))
-                    .child(div().w(px(3.8)).h(px(1.3)).bg(c_hi)),
-            )
-            .into_any_element();
-
-        // Balanced Command Palette icon
-        let c_pal = icon_color(self.palette_open, hovered_label == Some("Command Palette"));
-        let palette_icon = div()
-            .text_size(px(14.5))
-            .text_color(c_pal)
-            .child("⌘")
-            .into_any_element();
-
-        div()
-            .w(px(40.0))
-            .h_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .py(px(8.0))
-            .gap(px(5.0))
-            .bg(t.chrome_bg)
-            .border_l_1()
-            .border_color(t.border_subtle)
-            .child(
-                icon_btn("rail-tabs", tabs_icon, self.tabs_grid_open, "Tabs Grid", "⌘⇧O", 46.0)
+                button("rail-tabs", Icon::Grid, "Tabs grid")
+                    .shortcut("⌘⇧O")
+                    .selected(self.tabs_grid_open)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.tabs_grid_open = !this.tabs_grid_open;
                         this.split_menu_open = false;
@@ -1647,20 +1654,54 @@ impl CaretWorkspace {
                     })),
             )
             .child(
-                icon_btn("rail-split-r", split_right_icon, false, "Split Right", "⌘D", 79.0)
+                button("rail-split-r", Icon::SplitRight, "Split right")
+                    .shortcut("⌘D")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.split_active(SplitAxis::Horizontal, window, cx);
                     })),
             )
             .child(
-                icon_btn("rail-split-d", split_down_icon, false, "Split Down", "⌘⇧D", 112.0)
+                button("rail-split-d", Icon::SplitDown, "Split down")
+                    .shortcut("⌘⇧D")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.split_active(SplitAxis::Vertical, window, cx);
                     })),
-            )
+            );
+
+        let view = group()
+            .border_b_1()
             .child(
-                icon_btn("rail-clear", clear_icon, false, "Clear Screen", "⌘K", 145.0).on_click(
-                    cx.listener(|this, _, window, cx| {
+                tool("rail-wrap", Icon::Wrap, "Wrap lines", "⌘⇧L", ToolAction::ToggleWrap)
+                    .selected(wraps),
+            )
+            .child(tool(
+                "rail-top",
+                Icon::ScrollTop,
+                "Scroll to top",
+                "⌘Home",
+                ToolAction::ScrollTop,
+            ))
+            .child(tool(
+                "rail-end",
+                Icon::ScrollEnd,
+                "Scroll to end",
+                "⌘End",
+                ToolAction::ScrollEnd,
+            ));
+
+        let output = group()
+            .border_b_1()
+            .child(tool(
+                "rail-copy",
+                Icon::Copy,
+                "Copy last output",
+                "⌘⇧C",
+                ToolAction::CopyOutput,
+            ))
+            .child(
+                button("rail-clear", Icon::Clear, "Clear screen")
+                    .shortcut("⌘K")
+                    .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(session) = this.active_session() {
                             session.update(cx, |s, cx| {
                                 s.clear_screen();
@@ -1669,11 +1710,32 @@ impl CaretWorkspace {
                         }
                         this.refocus_active(window, cx);
                         cx.notify();
-                    }),
-                ),
-            )
+                    })),
+            );
+
+        let text = group()
+            .border_b_1()
+            .child(tool(
+                "rail-zoom-in",
+                Icon::ZoomIn,
+                "Bigger text",
+                "⌘+",
+                ToolAction::ZoomIn,
+            ))
+            .child(tool(
+                "rail-zoom-out",
+                Icon::ZoomOut,
+                "Smaller text",
+                "⌘−",
+                ToolAction::ZoomOut,
+            ));
+
+        let panels = group()
+            .border_t_1()
             .child(
-                icon_btn("rail-history", history_icon, self.history_open, "History", "⌘Y", 178.0)
+                button("rail-history", Icon::History, "History")
+                    .shortcut("⌘Y")
+                    .selected(self.history_open)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.history_open = !this.history_open;
                         if this.history_open {
@@ -1683,45 +1745,39 @@ impl CaretWorkspace {
                     })),
             )
             .child(
-                icon_btn(
-                    "rail-palette",
-                    palette_icon,
-                    self.palette_open,
-                    "Command Palette",
-                    "⌘⇧P",
-                    211.0,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.palette_open = !this.palette_open;
-                    this.palette_query.clear();
-                    this.palette_selected = 0;
-                    cx.notify();
-                })),
-            )
+                button("rail-palette", Icon::Command, "Command palette")
+                    .shortcut("⌘⇧P")
+                    .selected(self.palette_open)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.palette_open = !this.palette_open;
+                        this.palette_query.clear();
+                        this.palette_selected = 0;
+                        cx.notify();
+                    })),
+            );
+
+        div()
+            .id("right-rail")
+            .flex_shrink_0()
+            .w(px(40.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .bg(t.chrome_bg)
+            .border_l_1()
+            .border_color(t.border_subtle)
+            .child(layout)
+            .child(view)
+            .child(output)
+            .child(text)
+            .child(div().flex_1())
+            .child(panels)
     }
 
     fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let (cwd_text, git_branch, dims_text, state_text, state_color) = if let Some(session) = self.active_session() {
+        let (dims_text, state_text, state_color) = if let Some(session) = self.active_session() {
             let s = session.read(cx);
-            let branch = s
-                .cwd()
-                .and_then(|p| crate::engine::read_git_branch(p));
-            let cwd = s
-                .cwd()
-                .map(|p| {
-                    let full = p.display().to_string();
-                    if let Some(home) = dirs::home_dir() {
-                        let home_str = home.display().to_string();
-                        if full == home_str {
-                            return "~".to_string();
-                        }
-                        if let Some(rest) = full.strip_prefix(&home_str) {
-                            return format!("~{rest}");
-                        }
-                    }
-                    full
-                })
-                .unwrap_or_else(|| "~".to_string());
             let (cols, rows) = s.dimensions();
             let (st, sc) = if !s.alive() {
                 ("exited", self.app_theme().danger)
@@ -1733,28 +1789,18 @@ impl CaretWorkspace {
                     _ => ("ready", self.app_theme().success),
                 }
             };
-            (cwd, branch, format!("{cols}×{rows}"), st, sc)
+            (format!("{cols}×{rows}"), st, sc)
         } else {
-            ("~".to_string(), None, "0×0".to_string(), "idle", self.app_theme().text_muted)
+            ("0×0".to_string(), "idle", self.app_theme().text_muted)
         };
 
-        let left_text = self.status_toast.clone().unwrap_or(cwd_text);
-
-        let mut left_group = div()
+        let left_group = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(10.0))
             .child(div().text_color(state_color).child(format!("● {state_text}")))
-            .child(left_text);
-
-        if let Some(branch) = git_branch {
-            left_group = left_group.child(
-                div()
-                    .text_color(self.app_theme().git)
-                    .child(format!("⎇ {branch}")),
-            );
-        }
+            .children(self.status_toast.clone());
 
         let t = self.app_theme();
         div()
@@ -1784,66 +1830,48 @@ impl CaretWorkspace {
     }
 
     fn render_split_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let menu_item = |id: &'static str, label: &'static str, shortcut: &'static str| {
-            div()
-                .id(id)
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(16.0))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(4.0))
-                .text_size(px(12.0))
-                .text_color(self.app_theme().text)
-                .hover(|s| s.bg(self.app_theme().accent_soft))
-                .child(label)
-                .child(div().text_size(px(10.5)).text_color(self.app_theme().text_muted).child(shortcut))
-        };
-
+        let t = self.app_theme();
         div()
             .absolute()
             .top(px(42.0))
             .right(px(108.0))
-            .w(px(196.0))
-            .p(px(4.0))
-            .rounded(px(7.0))
-            .bg(self.app_theme().surface_bg)
+            .w(px(220.0))
+            .py(px(4.0))
+            .rounded(px(RADIUS))
+            .bg(t.surface_bg)
             .border_1()
-            .border_color(self.app_theme().border)
+            .border_color(t.border)
             .shadow_lg()
             .flex()
             .flex_col()
-            .gap(px(2.0))
             .child(
-                menu_item("split-menu-right", "Split Right", "⌘D").on_click(cx.listener(
-                    |this, _, window, cx| {
+                ListRow::new("split-menu-right", "Split right", t)
+                    .trailing(Kbd::new("⌘D", t))
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.split_menu_open = false;
                         this.split_active(SplitAxis::Horizontal, window, cx);
-                    },
-                )),
+                    })),
             )
             .child(
-                menu_item("split-menu-down", "Split Down", "⌘⇧D").on_click(cx.listener(
-                    |this, _, window, cx| {
+                ListRow::new("split-menu-down", "Split down", t)
+                    .trailing(Kbd::new("⌘⇧D", t))
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.split_menu_open = false;
                         this.split_active(SplitAxis::Vertical, window, cx);
-                    },
-                )),
+                    })),
             )
-            .child(div().h(px(1.0)).my(px(2.0)).bg(self.app_theme().border_subtle))
+            .child(div().h(px(1.0)).my(px(4.0)).bg(t.border_subtle))
             .child(
-                menu_item("split-menu-close", "Close Active Pane", "⌘W").on_click(cx.listener(
-                    |this, _, window, cx| {
+                ListRow::new("split-menu-close", "Close pane", t)
+                    .trailing(Kbd::new("⌘W", t))
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.split_menu_open = false;
                         this.close_active_pane(window, cx);
-                    },
-                )),
+                    })),
             )
     }
 
-    fn render_tabs_grid(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tabs_grid(&self, max_height: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let mut cards = Vec::with_capacity(self.tabs.len());
         for (idx, tab) in self.tabs.iter().enumerate() {
             let is_active = idx == self.active_tab;
@@ -1853,20 +1881,7 @@ impl CaretWorkspace {
                 let cwd_opt = s.read(cx).cwd().cloned();
                 let branch = cwd_opt.as_deref().and_then(crate::engine::read_git_branch);
                 let cwd_label = cwd_opt
-                    .map(|p| {
-                        let full = p.display().to_string();
-                        if let Some(home) = dirs::home_dir() {
-                            let hs = home.display().to_string();
-                            if full == hs {
-                                return "~".to_string();
-                            }
-                            if let Some(rest) = full.strip_prefix(&hs) {
-                                return format!("~{rest}");
-                            }
-                        }
-                        full
-                    })
-                    .unwrap_or_else(|| "~".to_string());
+                    .map_or_else(|| "~".to_string(), |p| display_path(&p));
                 let preview = s.update(cx, |sess, _| sess.preview_lines(10));
                 (title, cwd_label, branch, preview)
             } else {
@@ -1938,19 +1953,12 @@ impl CaretWorkspace {
                         ),
                 )
                 .child(
-                    div()
-                        .id(("grid-tab-close", idx))
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .text_size(px(11.0))
-                        .text_color(self.app_theme().text_muted)
-                        .hover(|s| s.bg(self.app_theme().surface_hover).text_color(self.app_theme().danger))
+                    Button::icon(("grid-tab-close", idx), Icon::Close, self.app_theme())
                         .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
                             this.active_tab = idx;
                             this.close_active_pane(window, cx);
-                        }))
-                        .child("×"),
+                        })),
                 );
 
             let mut footer = div()
@@ -1968,13 +1976,22 @@ impl CaretWorkspace {
                 .child(cwd_label);
 
             if let Some(b) = branch {
-                footer = footer.child(div().text_color(self.app_theme().git).child(format!("⎇ {b}")));
+                let color = self.app_theme().git;
+                footer = footer.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_color(color)
+                        .child(Icon::Branch.view(11.0, color))
+                        .child(b),
+                );
             }
 
             let card = div()
                 .id(("grid-tab-card", idx))
                 .w(px(280.0))
-                .rounded(px(9.0))
+                .rounded(px(RADIUS))
                 .overflow_hidden()
                 .bg(self.app_theme().canvas_bg)
                 .border_1()
@@ -2017,7 +2034,7 @@ impl CaretWorkspace {
                 .id("grid-new-tab-card")
                 .w(px(280.0))
                 .h(px(214.0))
-                .rounded(px(9.0))
+                .rounded(px(RADIUS))
                 .bg(self.app_theme().surface_bg.opacity(0.65))
                 .border_1()
                 .border_color(self.app_theme().border)
@@ -2032,7 +2049,7 @@ impl CaretWorkspace {
                     this.tabs_grid_open = false;
                     this.new_tab(window, cx);
                 }))
-                .child(div().text_size(px(24.0)).child("+"))
+                .child(Icon::Plus.view(20.0, self.app_theme().text_muted))
                 .child(div().text_size(px(12.0)).child("New Terminal Tab")),
         );
 
@@ -2068,23 +2085,13 @@ impl CaretWorkspace {
                     ),
             )
             .child(
-                div()
-                    .id("grid-close-btn")
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(5.0))
-                    .bg(self.app_theme().border_subtle)
-                    .border_1()
-                    .border_color(self.app_theme().border)
-                    .text_size(px(11.0))
-                    .text_color(self.app_theme().text_muted)
-                    .hover(|s| s.bg(self.app_theme().border).text_color(self.app_theme().text))
+                Button::new("grid-close-btn", "close", self.app_theme())
+                    .shortcut("esc")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.tabs_grid_open = false;
                         this.refocus_active(window, cx);
                         cx.notify();
-                    }))
-                    .child("Esc"),
+                    })),
             );
 
         div()
@@ -2099,36 +2106,43 @@ impl CaretWorkspace {
             .justify_center()
             .p(px(28.0))
             .child(top_bar)
-            .child(grid)
+            .child(
+                div()
+                    .id("grid-scroll")
+                    .w_full()
+                    .min_h_0()
+                    .max_h(px(max_height))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.grid_scroll)
+                    .child(grid),
+            )
     }
 
-    fn render_command_palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_command_palette(
+        &self,
+        max_height: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let items = self.filtered_palette();
-        let mut list = div().flex().flex_col().gap(px(2.0));
+        let t = self.app_theme();
+        let mut list = div()
+            .id("palette-list")
+            .flex()
+            .flex_col()
+            .max_h(px(max_height))
+            .overflow_y_scroll()
+            .track_scroll(&self.palette_scroll);
         for (idx, item) in items.iter().enumerate() {
-            let selected = idx == self.palette_selected;
             let action = item.action;
-            list = list.child(
-                div()
-                    .id(("palette-item", idx))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(4.0))
-                    .bg(if selected {
-                        self.app_theme().accent_soft
-                    } else {
-                        gpui::Hsla::from(rgba(0x00000000))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.execute_palette_action(action, window, cx);
-                    }))
-                    .child(div().text_size(px(13.0)).text_color(self.app_theme().text).child(item.label))
-                    .child(div().text_size(px(11.0)).text_color(self.app_theme().text_muted).child(item.shortcut)),
-            );
+            let mut row = ListRow::new(("palette-item", idx), item.label, t)
+                .selected(idx == self.palette_selected)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.execute_palette_action(action, window, cx);
+                }));
+            if !item.shortcut.is_empty() {
+                row = row.trailing(Kbd::new(item.shortcut, t));
+            }
+            list = list.child(row);
         }
 
         let query_display = if self.palette_query.is_empty() {
@@ -2145,6 +2159,8 @@ impl CaretWorkspace {
             .bg(rgba(0x00000066))
             .flex()
             .justify_center()
+            // Without this the dialog stretches to the backdrop's full height.
+            .items_start()
             .pt(px(54.0))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
                 this.palette_open = false;
@@ -2155,8 +2171,8 @@ impl CaretWorkspace {
             .child(
                 div()
                     .w(px(460.0))
-                    .p(px(10.0))
-                    .rounded(px(8.0))
+                    .py(px(8.0))
+                    .rounded(px(RADIUS))
                     .bg(self.app_theme().surface_bg.opacity(0.97))
                     .border_1()
                     .border_color(self.app_theme().border)
@@ -2166,9 +2182,10 @@ impl CaretWorkspace {
                     .gap(px(8.0))
                     .child(
                         div()
+                            .mx(px(8.0))
                             .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(5.0))
+                            .py(px(5.0))
+                            .rounded(px(RADIUS))
                             .bg(self.app_theme().canvas_bg)
                             .border_1()
                             .border_color(self.app_theme().accent)
@@ -2201,6 +2218,14 @@ impl Render for CaretWorkspace {
                 self.config.window.height = h.round();
                 let _ = self.config.save();
             }
+        }
+
+        // Closed overlays reopen at the top.
+        if !self.palette_open {
+            self.palette_scroll.set_offset(Default::default());
+        }
+        if !self.tabs_grid_open {
+            self.grid_scroll.set_offset(Default::default());
         }
 
         let active_focus = self
@@ -2247,22 +2272,14 @@ impl Render for CaretWorkspace {
                         .child("Press ⌘T or click below to start a new session."),
                 )
                 .child(
-                    div()
-                        .id("empty-new-tab-btn")
-                        .mt(px(4.0))
-                        .px(px(14.0))
-                        .py(px(7.0))
-                        .rounded(px(6.0))
-                        .bg(self.app_theme().accent_soft)
-                        .border_1()
-                        .border_color(self.app_theme().accent)
-                        .text_size(px(12.0))
-                        .text_color(self.app_theme().accent)
-                        .hover(|s| s.bg(self.app_theme().surface_active).border_color(self.app_theme().accent))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.new_tab(window, cx);
-                        }))
-                        .child("+ New Terminal"),
+                    div().mt(px(4.0)).child(
+                        Button::new("empty-new-tab-btn", "New tab", self.app_theme())
+                            .primary()
+                            .shortcut("⌘T")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_tab(window, cx);
+                            })),
+                    ),
                 )
                 .into_any_element()
         };
@@ -2294,6 +2311,7 @@ impl Render for CaretWorkspace {
             .size_full()
             .bg(t.shell_bg)
             .text_color(t.text)
+            .font_family(self.config.font.family.clone())
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.open_settings(SettingsTab::Paths, cx);
             }))
@@ -2376,49 +2394,15 @@ impl Render for CaretWorkspace {
         }
 
         if self.tabs_grid_open {
-            root = root.child(self.render_tabs_grid(cx));
+            root = root.child(self.render_tabs_grid((h - 110.0).max(120.0), cx));
         }
 
         if self.palette_open {
-            root = root.child(self.render_command_palette(cx));
+            root = root.child(self.render_command_palette((h - 160.0).max(120.0), cx));
         }
 
         if self.settings.open {
             root = root.child(self.render_settings_modal(cx));
-        }
-
-        if let Some((label, shortcut, top_px, is_right_rail)) = self.hovered_tooltip
-            && !self.has_modal_open()
-        {
-            let mut tip = div()
-                .absolute()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(9.0))
-                .py(px(5.0))
-                .rounded(px(6.0))
-                .bg(self.app_theme().surface_bg)
-                .border_1()
-                .border_color(self.app_theme().border)
-                .shadow_md()
-                .text_size(px(11.0))
-                .text_color(self.app_theme().text)
-                .child(label)
-                .child(div().text_size(px(10.0)).text_color(self.app_theme().text_muted).child(shortcut));
-
-            if is_right_rail {
-                tip = tip.right(px(46.0));
-                if top_px < 0.0 {
-                    tip = tip.bottom(px(34.0));
-                } else {
-                    tip = tip.top(px(top_px));
-                }
-            } else {
-                tip = tip.left(px(84.0)).top(px(top_px));
-            }
-            root = root.child(tip);
         }
 
         root

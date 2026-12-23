@@ -362,6 +362,122 @@ impl TerminalCore {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    pub fn scroll_to_top(&mut self) {
+        self.scroll_to(Scroll::Top);
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_to(Scroll::Bottom);
+    }
+
+    fn scroll_to(&mut self, to: Scroll) {
+        self.term.scroll_display(to);
+        self.dirty_all = true;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn scroll_page(&mut self, up: bool) {
+        self.scroll_to(if up { Scroll::PageUp } else { Scroll::PageDown });
+    }
+
+    /// Put the previous or next command at the top of the view.
+    pub fn jump_to_prompt(&mut self, up: bool) {
+        let grid = self.term.grid();
+        let offset = grid.display_offset() as i32;
+        let is_command = |line: &i32| {
+            grid[Line(*line)][Column(0)].c == '❯'
+                && (2..grid.columns()).any(|col| grid[Line(*line)][Column(col)].c != ' ')
+        };
+        let mut lines = -(grid.history_size() as i32)..grid.screen_lines() as i32;
+        let target = if up {
+            lines.rev().filter(|&line| line < -offset).find(is_command)
+        } else {
+            lines.find(|line| *line > -offset && is_command(line))
+        };
+        match target {
+            Some(line) => {
+                let wanted = (-line).max(0);
+                self.scroll(wanted - offset);
+            }
+            // Nothing further down: return to the live prompt.
+            None if !up => self.scroll_to_bottom(),
+            None => {}
+        }
+    }
+
+    /// Select everything, scrollback included.
+    pub fn select_all(&mut self) {
+        use alacritty_terminal::index::Side;
+        let grid = self.term.grid();
+        let start = Point::new(Line(-(grid.history_size() as i32)), Column(0));
+        let end = Point::new(
+            Line(grid.screen_lines() as i32 - 1),
+            Column(grid.columns() - 1),
+        );
+        let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+        selection.update(end, Side::Right);
+        self.term.selection = Some(selection);
+        self.dirty_all = true;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Columns used by the widest line currently in view.
+    pub fn content_width(&self) -> usize {
+        let grid = self.term.grid();
+        let top = -(grid.display_offset() as i32);
+        (top..top + grid.screen_lines() as i32)
+            .map(|line| {
+                (0..grid.columns())
+                    .rev()
+                    .find(|&col| grid[Line(line)][Column(col)].c != ' ')
+                    .map_or(0, |col| col + 1)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Output of the most recent command that printed anything, including
+    /// lines that have scrolled out of view. Soft-wrapped rows are rejoined.
+    pub fn last_command_output(&self) -> Option<String> {
+        let grid = self.term.grid();
+        let last_column = Column(grid.columns() - 1);
+        let mut lines: Vec<String> = Vec::new();
+        let mut continues = false;
+        for line in -(grid.history_size() as i32)..grid.screen_lines() as i32 {
+            let row = &grid[Line(line)];
+            let text: String = (0..grid.columns())
+                .map(|col| &row[Column(col)])
+                .filter(|cell| !cell.flags.contains(CellFlags::WIDE_CHAR_SPACER))
+                .map(|cell| cell.c)
+                .collect();
+            match lines.last_mut() {
+                Some(previous) if continues => previous.push_str(&text),
+                _ => lines.push(text),
+            }
+            continues = row[last_column].flags.contains(CellFlags::WRAPLINE);
+        }
+
+        let mut end = lines.len();
+        for start in (0..lines.len()).rev() {
+            let line = lines[start].trim_end();
+            if line != "❯" && !line.starts_with("❯ ") {
+                continue;
+            }
+            let output = lines[start + 1..end]
+                .iter()
+                .map(|l| l.trim_end())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let output = output.trim_matches('\n');
+            // A bare prompt ran nothing, so whatever follows it is not output.
+            if line != "❯" && !output.is_empty() {
+                return Some(output.to_string());
+            }
+            end = start;
+        }
+        None
+    }
+
     /// Start or update a text selection.
     pub fn start_selection(&mut self, col: usize, row: usize) {
         let line = Line(row as i32 - self.term.grid().display_offset() as i32);
@@ -632,5 +748,85 @@ mod tests {
         let line: String = snap.cells[..11].iter().map(|c| c.c).collect();
         assert_eq!(line, "hello caret");
         assert_eq!(snap.cwd, Some(PathBuf::from("/home/dev")));
+    }
+
+    fn core_with(cols: u16, rows: u16, bytes: &str) -> TerminalCore {
+        let mut core = TerminalCore::new(
+            TerminalSize {
+                cols,
+                rows,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            1000,
+            &ThemeConfig::default(),
+            CursorStyleConfig::Beam,
+        );
+        core.process_bytes(bytes.as_bytes());
+        core
+    }
+
+    #[test]
+    fn last_output_reaches_into_scrollback_and_rejoins_wrapped_lines() {
+        let core = core_with(
+            10,
+            3,
+            "❯ old\r\nstale\r\n\r\n❯ run\r\nabcdefghijklmno\r\ntwo\r\nthree\r\n\r\n❯ ",
+        );
+        assert_eq!(
+            core.last_command_output().as_deref(),
+            Some("abcdefghijklmno\ntwo\nthree")
+        );
+    }
+
+    #[test]
+    fn last_output_skips_commands_that_printed_nothing() {
+        let core = core_with(20, 10, "❯ ls\r\na.rs\r\n\r\n❯ true\r\n\r\n❯ ");
+        assert_eq!(core.last_command_output().as_deref(), Some("a.rs"));
+        assert_eq!(core_with(20, 5, "❯ ").last_command_output(), None);
+    }
+
+    #[test]
+    fn jumps_between_commands_in_scrollback() {
+        let mut core = core_with(
+            20,
+            3,
+            "❯ one\r\na\r\nb\r\n\r\n❯ two\r\nc\r\nd\r\n\r\n❯ ",
+        );
+        let top = |core: &mut TerminalCore| {
+            core.snapshot(false).cells[..5]
+                .iter()
+                .map(|c| c.c)
+                .collect::<String>()
+        };
+        core.jump_to_prompt(true);
+        assert_eq!(top(&mut core), "❯ two");
+        core.jump_to_prompt(true);
+        assert_eq!(top(&mut core), "❯ one");
+        core.jump_to_prompt(false);
+        assert_eq!(top(&mut core), "❯ two");
+        core.jump_to_prompt(false);
+        assert_eq!(core.snapshot(false).display_offset, 0);
+    }
+
+    #[test]
+    fn select_all_includes_scrollback() {
+        let mut core = core_with(10, 2, "first\r\nsecond\r\nthird");
+        core.select_all();
+        let text = core.selected_text().unwrap_or_default();
+        assert!(text.starts_with("first") && text.trim_end().ends_with("third"), "{text:?}");
+    }
+
+    #[test]
+    fn widening_the_grid_unwraps_long_lines() {
+        let mut core = core_with(10, 4, "abcdefghijklmnop");
+        assert_eq!(core.content_width(), 10);
+        core.resize(TerminalSize {
+            cols: 40,
+            rows: 4,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        assert_eq!(core.content_width(), 16);
     }
 }

@@ -3,9 +3,12 @@
 //! 2. Reusable Caret command scripts
 //! 3. Appearance & intelligence preferences (`config.toml`)
 
+use std::ops::Range;
+
 use gpui::{
-    Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgb, rgba,
+    Context, HighlightStyle, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, StyledText,
+    Window, div, prelude::FluentBuilder, px, rgb, rgba, transparent_black,
 };
 
 use crate::engine::{
@@ -13,7 +16,9 @@ use crate::engine::{
     ZshrcPathEntry, add_zshrc_path, config_path, is_valid_script_name, load_zshrc_paths,
     parse_hex_color, remove_zshrc_path, sync_caret_scripts_zsh, zshrc_path,
 };
-use crate::ui::workspace::CaretWorkspace;
+use crate::ui::components::{Button, Field, ListRow, Panel, RADIUS, Segmented, Toggle};
+use crate::ui::icons::Icon;
+use crate::ui::workspace::{CaretWorkspace, display_path};
 
 /// Active category inside the Settings modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -60,11 +65,17 @@ pub struct SettingsState {
     pub cursor: usize,
     /// True when the user pressed Cmd/Ctrl+A in the active field.
     pub select_all: bool,
+    /// Column that up/down try to return to across shorter lines.
+    goal_column: Option<usize>,
+    /// Scroll position of the script editor, so the caret can be kept in view.
+    script_scroll: ScrollHandle,
+    pub(crate) content_scroll: ScrollHandle,
     pub message: Option<(String, bool)>, // (text, is_error)
 }
 
 impl SettingsState {
     pub fn open_modal(&mut self, tab: SettingsTab) {
+        self.content_scroll.set_offset(Default::default());
         self.open = true;
         self.tab = tab;
         self.zshrc_paths = load_zshrc_paths();
@@ -165,11 +176,69 @@ impl SettingsState {
         self.cursor = new_pos;
     }
 
+    /// Byte offset where the line containing `pos` begins.
+    fn line_start(&self, pos: usize) -> usize {
+        self.active_input()[..pos].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    /// Byte offset of the newline (or end of text) closing the line at `pos`.
+    fn line_end(&self, pos: usize) -> usize {
+        let s = self.active_input();
+        s[pos..].find('\n').map_or(s.len(), |i| pos + i)
+    }
+
+    /// Zero-based line the caret is on.
+    fn cursor_line(&self) -> usize {
+        self.active_input()[..self.clamped_cursor()].matches('\n').count()
+    }
+
+    /// Delete back to the start of the line, or join lines if already there.
     pub fn delete_to_start(&mut self) {
+        if self.select_all {
+            self.backspace();
+            return;
+        }
         let pos = self.clamped_cursor();
-        self.active_input_mut().drain(0..pos);
-        self.cursor = 0;
+        let start = self.line_start(pos);
+        if start == pos {
+            self.backspace();
+            return;
+        }
+        self.active_input_mut().drain(start..pos);
+        self.cursor = start;
+    }
+
+    pub fn move_up(&mut self) {
+        self.move_vertical(true);
+    }
+
+    pub fn move_down(&mut self) {
+        self.move_vertical(false);
+    }
+
+    fn move_vertical(&mut self, up: bool) {
         self.select_all = false;
+        let pos = self.clamped_cursor();
+        let start = self.line_start(pos);
+        let end = self.line_end(pos);
+        let column = self.active_input()[start..pos].chars().count();
+        let goal = *self.goal_column.get_or_insert(column);
+
+        let target = if up {
+            if start == 0 {
+                self.cursor = 0;
+                return;
+            }
+            self.line_start(start - 1)..start - 1
+        } else {
+            if end == self.active_input_len() {
+                self.cursor = end;
+                return;
+            }
+            end + 1..self.line_end(end + 1)
+        };
+        let line = &self.active_input()[target.clone()];
+        self.cursor = target.start + line.char_indices().nth(goal).map_or(line.len(), |(i, _)| i);
     }
 
     pub fn delete_forward(&mut self) {
@@ -216,10 +285,20 @@ impl SettingsState {
 
     pub fn move_home(&mut self) {
         self.select_all = false;
-        self.cursor = 0;
+        self.cursor = self.line_start(self.clamped_cursor());
     }
 
     pub fn move_end(&mut self) {
+        self.select_all = false;
+        self.cursor = self.line_end(self.clamped_cursor());
+    }
+
+    pub fn move_to_start(&mut self) {
+        self.select_all = false;
+        self.cursor = 0;
+    }
+
+    pub fn move_to_end(&mut self) {
         self.select_all = false;
         self.cursor = self.active_input_len();
     }
@@ -278,6 +357,23 @@ impl CaretWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !matches!(event.keystroke.key.as_str(), "up" | "down") {
+            self.settings.goal_column = None;
+        }
+        self.apply_settings_key(event, window, cx);
+        if self.settings.active_field == SettingsField::ScriptCommand {
+            self.settings
+                .script_scroll
+                .scroll_to_item(self.settings.cursor_line());
+        }
+    }
+
+    fn apply_settings_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
 
@@ -324,6 +420,16 @@ impl CaretWorkspace {
                 }
                 "right" => {
                     self.settings.move_end();
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    self.settings.move_to_start();
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    self.settings.move_to_end();
                     cx.notify();
                     return;
                 }
@@ -377,6 +483,18 @@ impl CaretWorkspace {
             "right" => {
                 if self.settings.tab != SettingsTab::Appearance {
                     self.settings.move_right();
+                    cx.notify();
+                }
+            }
+            "up" => {
+                if self.settings.tab != SettingsTab::Appearance {
+                    self.settings.move_up();
+                    cx.notify();
+                }
+            }
+            "down" => {
+                if self.settings.tab != SettingsTab::Appearance {
+                    self.settings.move_down();
                     cx.notify();
                 }
             }
@@ -631,40 +749,16 @@ impl CaretWorkspace {
         let path_count = self.settings.zshrc_paths.len();
         let script_count = self.config.scripts.len();
 
+        let theme = self.app_theme();
         let nav_item = |id: &'static str,
                         label: &'static str,
                         badge: Option<String>,
                         tab: SettingsTab| {
-            let selected = active_tab == tab;
-            let mut row = div()
-                .id(id)
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(6.0))
-                .bg(if selected {
-                    self.app_theme().surface_active
-                } else {
-                    gpui::Hsla::from(rgba(0x00000000))
-                })
-                .border_1()
-                .border_color(if selected {
-                    self.app_theme().border
-                } else {
-                    gpui::Hsla::from(rgba(0x00000000))
-                })
-                .text_size(px(12.5))
-                .text_color(if selected {
-                    self.app_theme().text
-                } else {
-                    self.app_theme().text_muted
-                })
-                .hover(|s| s.bg(self.app_theme().surface_hover).text_color(self.app_theme().text))
+            let row = ListRow::new(id, label, theme)
+                .selected(active_tab == tab)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings.tab = tab;
+                    this.settings.content_scroll.set_offset(Default::default());
                     this.settings.active_field = match tab {
                         SettingsTab::Paths => SettingsField::PathInput,
                         SettingsTab::Scripts => SettingsField::ScriptName,
@@ -673,30 +767,11 @@ impl CaretWorkspace {
                     };
                     this.settings.message = None;
                     cx.notify();
-                }))
-                .child(label);
-
-            if let Some(b) = badge {
-                row = row.child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded_full()
-                        .bg(if selected {
-                            self.app_theme().accent_soft
-                        } else {
-                            self.app_theme().border_subtle
-                        })
-                        .text_size(px(10.0))
-                        .text_color(if selected {
-                            self.app_theme().accent
-                        } else {
-                            self.app_theme().text_muted
-                        })
-                        .child(b),
-                );
+                }));
+            match badge {
+                Some(count) => row.meta(count),
+                None => row,
             }
-            row
         };
 
         let t = self.app_theme();
@@ -706,15 +781,14 @@ impl CaretWorkspace {
             .h_full()
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .p(px(14.0))
-            .rounded_l(px(11.0))
+            .py(px(14.0))
+            .rounded_l(px(RADIUS))
             .bg(t.chrome_bg)
             .border_r_1()
             .border_color(t.border_subtle)
             .child(
                 div()
-                    .px(px(6.0))
+                    .px(px(10.0))
                     .pb(px(10.0))
                     .text_size(px(15.0))
                     .text_color(self.app_theme().text)
@@ -722,7 +796,7 @@ impl CaretWorkspace {
             )
             .child(
                 div()
-                    .px(px(6.0))
+                    .px(px(10.0))
                     .pb(px(2.0))
                     .text_size(px(10.0))
                     .text_color(self.app_theme().text_dim)
@@ -748,7 +822,7 @@ impl CaretWorkspace {
             ))
             .child(
                 div()
-                    .px(px(6.0))
+                    .px(px(10.0))
                     .pt(px(10.0))
                     .pb(px(2.0))
                     .text_size(px(10.0))
@@ -764,7 +838,7 @@ impl CaretWorkspace {
             .child(div().flex_1())
             .child(
                 div()
-                    .px(px(6.0))
+                    .px(px(10.0))
                     .text_size(px(10.0))
                     .text_color(self.app_theme().text_dim)
                     .child("Local-first · no telemetry"),
@@ -784,7 +858,7 @@ impl CaretWorkspace {
             .h_full()
             .flex()
             .flex_col()
-            .rounded_r(px(11.0))
+            .rounded_r(px(RADIUS))
             .bg(t.canvas_bg)
             .child(
                 div()
@@ -795,28 +869,19 @@ impl CaretWorkspace {
                     .px(px(16.0))
                     .pt(px(12.0))
                     .child(
-                        div()
-                            .id("cfg-close")
-                            .px(px(9.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(self.app_theme().surface_bg)
-                            .border_1()
-                            .border_color(self.app_theme().border)
-                            .text_size(px(11.0))
-                            .text_color(self.app_theme().text_muted)
-                            .hover(|s| s.bg(self.app_theme().border).text_color(self.app_theme().text))
+                        Button::new("cfg-close", "close", t)
+                            .shortcut("esc")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.settings.close();
                                 this.refocus_active(window, cx);
                                 cx.notify();
-                            }))
-                            .child("Esc"),
+                            })),
                     ),
             )
             .child(
                 div()
                     .id("cfg-content-scroll")
+                    .track_scroll(&self.settings.content_scroll)
                     .flex_1()
                     .w_full()
                     .min_w_0()
@@ -829,27 +894,16 @@ impl CaretWorkspace {
             );
 
         if let Some((msg, is_err)) = &self.settings.message {
+            let tone = if *is_err { t.danger } else { t.success };
             right_pane = right_pane.child(
                 div()
                     .px(px(22.0))
                     .py(px(9.0))
-                    .bg(if *is_err {
-                        rgba(0x3a1f24cc)
-                    } else {
-                        rgba(0x142b1dcc)
-                    })
+                    .bg(tone.opacity(0.12))
                     .border_t_1()
-                    .border_color(if *is_err {
-                        rgb(0x6e2c33)
-                    } else {
-                        rgb(0x235232)
-                    })
+                    .border_color(tone.opacity(0.45))
                     .text_size(px(11.5))
-                    .text_color(if *is_err {
-                        rgb(0xffa198)
-                    } else {
-                        rgb(0x7ee787)
-                    })
+                    .text_color(tone)
                     .child(msg.clone()),
             );
         }
@@ -859,7 +913,7 @@ impl CaretWorkspace {
             .max_w(gpui::relative(0.94))
             .h(px(580.0))
             .max_h(gpui::relative(0.90))
-            .rounded(px(12.0))
+            .rounded(px(RADIUS))
             .overflow_hidden()
             .bg(t.canvas_bg)
             .border_1()
@@ -944,206 +998,109 @@ impl CaretWorkspace {
     }
 
     fn section_header(&self, title: &'static str, subtitle: String) -> impl IntoElement {
+        let t = self.app_theme();
         div()
             .flex()
             .flex_col()
-            .gap(px(3.0))
-            .pb(px(12.0))
-            .border_b_1()
-            .border_color(self.app_theme().border_subtle)
-            .child(
-                div()
-                    .text_size(px(16.0))
-                    .text_color(self.app_theme().text)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(self.app_theme().text_muted)
-                    .child(subtitle),
-            )
+            .gap(px(2.0))
+            .pb(px(4.0))
+            .child(div().text_size(px(14.0)).text_color(t.text).child(title))
+            .child(div().text_size(px(11.0)).text_color(t.text_dim).child(subtitle))
+    }
+
+    /// Placeholder line for a list with nothing in it.
+    fn empty_note(&self, text: &'static str) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(3.0))
+            .text_size(px(11.5))
+            .text_color(self.app_theme().text_dim)
+            .child(text)
+    }
+
+    /// A labelled, clickable settings input bound to `field`.
+    fn input_field(
+        &self,
+        id: &'static str,
+        field: SettingsField,
+        value: &str,
+        placeholder: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Field {
+        let focused = self.settings.active_field == field;
+        Field::new(
+            id,
+            self.render_input_contents(value, placeholder, focused),
+            self.app_theme(),
+        )
+        .focused(focused)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.settings.focus_field(field);
+            cx.notify();
+        }))
     }
 
     fn render_paths_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let input_focused = self.settings.active_field == SettingsField::PathInput;
-        let path_display = if self.settings.path_input.is_empty() {
-            "/opt/homebrew/bin  or  $HOME/my-sdk/bin".to_string()
-        } else {
-            self.settings.path_input.clone()
-        };
+        let t = self.app_theme();
 
-        let add_card = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .rounded(px(8.0))
-            .bg(self.app_theme().surface_bg)
-            .border_1()
-            .border_color(self.app_theme().border_subtle)
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(self.app_theme().text_muted)
-                    .child("Add new directory to PATH"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("cfg-path-input")
-                            .flex_1()
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .rounded(px(6.0))
-                            .bg(self.app_theme().canvas_bg)
-                            .border_1()
-                            .border_color(if input_focused {
-                                self.app_theme().accent
-                            } else {
-                                self.app_theme().border
-                            })
-                            .text_size(px(12.0))
-                            .text_color(if self.settings.path_input.is_empty() {
-                                self.app_theme().text_dim
-                            } else {
-                                self.app_theme().text
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.focus_field(SettingsField::PathInput);
-                                cx.notify();
-                            }))
-                            .child(self.render_input_contents(
-                                &self.settings.path_input,
-                                "/opt/homebrew/bin  or  $HOME/my-sdk/bin",
-                                input_focused,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("cfg-path-add")
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(0x238636))
-                            .text_size(px(12.0))
-                            .text_color(rgb(0xffffff))
-                            .hover(|s| s.bg(rgb(0x2ea043)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.submit_new_path(cx);
-                            }))
-                            .child("Export"),
-                    )
-                    .child(
-                        div()
-                            .id("cfg-path-reload")
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .rounded(px(6.0))
-                            .bg(self.app_theme().border_subtle)
-                            .border_1()
-                            .border_color(self.app_theme().border)
-                            .text_size(px(12.0))
-                            .text_color(self.app_theme().text)
-                            .hover(|s| s.bg(self.app_theme().border))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(session) = this.active_session() {
-                                    let cmd = format!("source \"{}\"\r", zshrc_path().display());
-                                    session.update(cx, |s, _| s.send_bytes(cmd.as_bytes()));
-                                }
-                                this.settings.close();
-                                this.refocus_active(window, cx);
-                                cx.notify();
-                            }))
-                            .child("↻ Reload"),
-                    ),
-            );
+        let add_panel = Panel::new("ADD TO PATH", t).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().flex_1().min_w_0().child(self.input_field(
+                    "cfg-path-input",
+                    SettingsField::PathInput,
+                    &self.settings.path_input,
+                    "/opt/homebrew/bin  or  $HOME/my-sdk/bin",
+                    cx,
+                )))
+                .child(
+                    Button::new("cfg-path-add", "Export", t)
+                        .primary()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.submit_new_path(cx);
+                        })),
+                )
+                .child(Button::new("cfg-path-reload", "Reload", t).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        if let Some(session) = this.active_session() {
+                            let cmd = format!("source \"{}\"\r", zshrc_path().display());
+                            session.update(cx, |s, _| s.send_bytes(cmd.as_bytes()));
+                        }
+                        this.settings.close();
+                        this.refocus_active(window, cx);
+                        cx.notify();
+                    },
+                ))),
+        );
 
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(px(5.0));
-
+        let mut list = Panel::new("ACTIVE EXPORTS", t);
         if self.settings.zshrc_paths.is_empty() {
             list = list.child(
-                div()
-                    .p(px(16.0))
-                    .rounded(px(8.0))
-                    .bg(self.app_theme().chrome_bg)
-                    .border_1()
-                    .border_color(self.app_theme().border_subtle)
-                    .text_size(px(12.0))
-                    .text_color(self.app_theme().text_dim)
-                    .child("No PATH exports found in ~/.zshrc yet. Add one above."),
+                self.empty_note("No PATH exports found in ~/.zshrc yet. Add one above."),
             );
-        } else {
-            for (idx, entry) in self.settings.zshrc_paths.iter().enumerate() {
-                let raw = entry.raw_line.clone();
-                let (badge, badge_bg, badge_fg) = if entry.managed {
-                    ("caret", self.app_theme().accent_soft, self.app_theme().accent)
-                } else {
-                    ("zshrc", self.app_theme().border_subtle, self.app_theme().text_muted)
-                };
-                list = list.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(7.0))
-                        .bg(self.app_theme().chrome_bg)
-                        .border_1()
-                        .border_color(self.app_theme().border_subtle)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(1.5))
-                                        .rounded_full()
-                                        .bg(badge_bg)
-                                        .text_size(px(10.0))
-                                        .text_color(badge_fg)
-                                        .child(badge),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(self.app_theme().text)
-                                        .child(entry.value.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(("cfg-rm-path", idx))
-                                .px(px(9.0))
-                                .py(px(3.0))
-                                .rounded(px(5.0))
-                                .bg(self.app_theme().surface_bg)
-                                .text_size(px(11.0))
-                                .text_color(rgb(0xff7b72))
-                                .hover(|s| s.bg(rgb(0x3a1f24)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_path_entry(raw.clone(), cx);
-                                }))
-                                .child("Remove"),
-                        ),
-                );
-            }
+        }
+        for (idx, entry) in self.settings.zshrc_paths.iter().enumerate() {
+            let raw = entry.raw_line.clone();
+            let (source, color) = if entry.managed {
+                ("caret", t.accent)
+            } else {
+                ("zshrc", t.text_dim)
+            };
+            list = list.child(
+                ListRow::new(("cfg-path-row", idx), entry.value.clone(), t)
+                    .glyph(source, color)
+                    .glyph_width(40.0)
+                    .trailing(
+                        Button::new(("cfg-rm-path", idx), "Remove", t)
+                            .danger()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_path_entry(raw.clone(), cx);
+                            })),
+                    ),
+            );
         }
 
         div()
@@ -1152,193 +1109,203 @@ impl CaretWorkspace {
             .gap(px(14.0))
             .child(self.section_header(
                 "PATH Exports",
-                format!("Applies directly to {}", zshrc_path().display()),
+                format!("Applies directly to {}", display_path(&zshrc_path())),
             ))
-            .child(add_card)
-            .child(
+            .child(add_panel)
+            .child(list)
+    }
+
+    /// Multi-line editor with bash highlighting, a block caret and click-to-place.
+    fn render_script_editor(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = self.app_theme();
+        let focused = self.settings.active_field == SettingsField::ScriptCommand;
+        let script = self.settings.script_command.as_str();
+        let caret = (focused && !self.settings.select_all).then(|| self.settings.clamped_cursor());
+        let mut highlighter = CommandHighlighter::new();
+
+        let mut editor = div()
+            .id("cfg-script-cmd")
+            .w_full()
+            .min_w_0()
+            .min_h(px(108.0))
+            .max_h(px(180.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.settings.script_scroll)
+            .flex()
+            .flex_col()
+            .py(px(6.0))
+            .rounded(px(RADIUS))
+            .bg(t.chrome_bg)
+            .border_1()
+            .border_color(if focused { t.accent } else { t.border })
+            .text_size(px(12.0))
+            .line_height(px(18.0))
+            .cursor_text()
+            // Clicks below the last line land here and put the caret at the end.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.goal_column = None;
+                    this.settings.focus_field(SettingsField::ScriptCommand);
+                    cx.notify();
+                }),
+            );
+
+        let mut line_start = 0;
+        for (line_idx, line) in script.split('\n').enumerate() {
+            let line_end = line_start + line.len();
+            let caret_col = caret
+                .filter(|pos| (line_start..=line_end).contains(pos))
+                .map(|pos| pos - line_start);
+
+            let mut text = line.to_string();
+            let mut spans: Vec<(Range<usize>, Hsla)> = Vec::new();
+            if script.is_empty() {
+                text = "# Write shell commands here".to_string();
+                spans.push((0..text.len(), t.text_dim));
+            } else {
+                for tok in highlighter.tokenize(line) {
+                    let color = match tok.kind {
+                        TokenKind::Command => t.accent,
+                        TokenKind::Flag => t.git,
+                        TokenKind::StringLiteral => t.success,
+                        TokenKind::Operator | TokenKind::Redirect => t.danger,
+                        TokenKind::Variable => t.warning,
+                        TokenKind::Comment => t.text_dim,
+                        TokenKind::Argument => t.text,
+                    };
+                    spans.push((tok.start..tok.end, color));
+                }
+            }
+
+            let caret_range = caret_col.map(|col| {
+                let width = text[col..].chars().next().map(char::len_utf8);
+                if width.is_none() {
+                    text.push(' ');
+                }
+                col..col + width.unwrap_or(1)
+            });
+
+            // Highlight ranges must not overlap, so cut syntax spans around the caret.
+            let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+            for (span, color) in spans {
+                let style = HighlightStyle {
+                    color: Some(color),
+                    ..Default::default()
+                };
+                match &caret_range {
+                    Some(c) if c.start < span.end && span.start < c.end => {
+                        if span.start < c.start {
+                            highlights.push((span.start..c.start, style));
+                        }
+                        if c.end < span.end {
+                            highlights.push((c.end..span.end, style));
+                        }
+                    }
+                    _ => highlights.push((span, style)),
+                }
+            }
+            if let Some(range) = caret_range {
+                highlights.push((
+                    range,
+                    HighlightStyle {
+                        color: Some(t.canvas_bg),
+                        background_color: Some(t.accent),
+                        ..Default::default()
+                    },
+                ));
+                highlights.sort_by_key(|(range, _)| range.start);
+            }
+
+            let styled = StyledText::new(text).with_highlights(highlights);
+            let layout = styled.layout().clone();
+            let selected = focused && self.settings.select_all;
+
+            editor = editor.child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(6.0))
+                    .flex_row()
+                    .flex_shrink_0()
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .text_color(self.app_theme().text_dim)
-                            .child("ACTIVE EXPORTS"),
+                            .w(px(30.0))
+                            .flex_shrink_0()
+                            .pr(px(8.0))
+                            .flex()
+                            .justify_end()
+                            .text_color(if caret_col.is_some() {
+                                t.text_muted
+                            } else {
+                                t.text_dim
+                            })
+                            .child(format!("{}", line_idx + 1)),
                     )
-                    .child(list),
-            )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h(px(18.0))
+                            .pr(px(8.0))
+                            .when(selected, |el| el.bg(t.accent_soft))
+                            .child(styled),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let col = layout
+                                .index_for_position(event.position)
+                                .unwrap_or_else(|nearest| nearest);
+                            // The placeholder and the end-of-line caret cell are not text.
+                            let end = line_end.min(this.settings.script_command.len());
+                            this.settings.focus_field(SettingsField::ScriptCommand);
+                            this.settings.cursor = (line_start + col).min(end);
+                            this.settings.goal_column = None;
+                            cx.notify();
+                        }),
+                    ),
+            );
+            line_start = line_end + 1;
+        }
+
+        editor
     }
 
     fn render_scripts_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let field_box = |id: &'static str,
-                         field: SettingsField,
-                         label: &'static str,
-                         value: &str,
-                         placeholder: &'static str,
-                         active_field: SettingsField| {
-            let focused = active_field == field;
-            let text = if value.is_empty() {
-                placeholder.to_string()
-            } else {
-                value.to_string()
-            };
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(self.app_theme().text_muted)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .id(id)
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(6.0))
-                        .bg(self.app_theme().canvas_bg)
-                        .border_1()
-                        .border_color(if focused {
-                            self.app_theme().accent
-                        } else {
-                            self.app_theme().border
-                        })
-                        .text_size(px(12.0))
-                        .text_color(if value.is_empty() {
-                            self.app_theme().text_dim
-                        } else {
-                            self.app_theme().text
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.focus_field(field);
-                            cx.notify();
-                        }))
-                        .child(self.render_input_contents(value, placeholder, focused)),
-                )
-        };
+        let t = self.app_theme();
 
-        let active = self.settings.active_field;
-        let cmd_focused = active == SettingsField::ScriptCommand;
+        let code_editor = self.render_script_editor(cx);
 
-        // Multi-line syntax-highlighted code editor using tree-sitter-bash
-        let mut highlighter = CommandHighlighter::new();
-        let raw_lines: Vec<&str> = if self.settings.script_command.is_empty() {
-            Vec::new()
-        } else {
-            self.settings.script_command.split('\n').collect()
-        };
-
-        let mut gutter = div()
-            .flex()
-            .flex_col()
-            .items_end()
-            .w(px(28.0))
-            .pr(px(8.0))
-            .py(px(8.0))
-            .bg(self.app_theme().chrome_bg)
-            .border_r_1()
-            .border_color(self.app_theme().border_subtle)
-            .font_family(self.config.font.family.clone())
-            .text_size(px(11.5))
-            .text_color(self.app_theme().text_dim);
-
-        let mut code_area = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .px(px(10.0))
-            .py(px(8.0))
-            .font_family(self.config.font.family.clone())
-            .text_size(px(12.0));
-
-        if raw_lines.is_empty() {
-            gutter = gutter.child(div().h(px(18.0)).child("1"));
-            code_area = code_area.child(
+        let editor_panel = Panel::new("SCRIPT EDITOR (sh/zsh)", t)
+            .child(
                 div()
-                    .h(px(18.0))
                     .flex()
                     .flex_row()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_color(self.app_theme().text_dim)
-                            .child("# Write shell commands here (Enter = newline, ⌘Enter = save)"),
-                    ),
-            );
-        } else {
-            let last_idx = raw_lines.len() - 1;
-            for (line_idx, line) in raw_lines.iter().enumerate() {
-                gutter = gutter.child(
-                    div()
-                        .h(px(18.0))
-                        .flex()
-                        .items_center()
-                        .child(format!("{}", line_idx + 1)),
-                );
-
-                let mut line_row = div()
-                    .h(px(18.0))
-                    .flex()
-                    .flex_row()
-                    .items_center();
-
-                let tokens = highlighter.tokenize(line);
-                if tokens.is_empty() {
-                    if !line.is_empty() {
-                        line_row = line_row.child(
-                            div().text_color(self.app_theme().text).child((*line).to_string()),
-                        );
-                    }
-                } else {
-                    let mut cursor = 0usize;
-                    for tok in tokens {
-                        if tok.start > cursor {
-                            line_row = line_row.child(
-                                div()
-                                    .text_color(self.app_theme().text_muted)
-                                    .child(line[cursor..tok.start].to_string()),
-                            );
-                        }
-                        let color = match tok.kind {
-                            TokenKind::Command => self.app_theme().accent,
-                            TokenKind::Flag => self.app_theme().git,
-                            TokenKind::StringLiteral => self.app_theme().success,
-                            TokenKind::Operator | TokenKind::Redirect => self.app_theme().danger,
-                            TokenKind::Variable => self.app_theme().warning,
-                            TokenKind::Comment => self.app_theme().text_dim,
-                            TokenKind::Argument => self.app_theme().text,
-                        };
-                        line_row = line_row.child(
-                            div()
-                                .text_color(color)
-                                .child(line[tok.start..tok.end].to_string()),
-                        );
-                        cursor = tok.end;
-                    }
-                    if cursor < line.len() {
-                        line_row = line_row.child(
-                            div()
-                                .text_color(self.app_theme().text)
-                                .child(line[cursor..].to_string()),
-                        );
-                    }
-                }
-
-                if cmd_focused && line_idx == last_idx {
-                    line_row = line_row.child(div().text_color(self.app_theme().accent).child("▎"));
-                }
-
-                code_area = code_area.child(line_row);
-            }
-        }
-
-        let code_editor = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(8.0))
+                    .child(div().w(px(160.0)).flex_shrink_0().child(
+                        self.input_field(
+                            "cfg-script-name",
+                            SettingsField::ScriptName,
+                            &self.settings.script_name,
+                            "e.g. devup",
+                            cx,
+                        )
+                        .label("command name"),
+                    ))
+                    .child(div().flex_1().min_w_0().child(
+                        self.input_field(
+                            "cfg-script-desc",
+                            SettingsField::ScriptDescription,
+                            &self.settings.script_description,
+                            "e.g. Build and start app",
+                            cx,
+                        )
+                        .label("description (optional)"),
+                    )),
+            )
+            .child(code_editor)
             .child(
                 div()
                     .flex()
@@ -1348,231 +1315,71 @@ impl CaretWorkspace {
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(self.app_theme().text_muted)
-                            .child("Script Editor (sh/zsh)"),
+                            .text_color(t.text_dim)
+                            .child("⇥ indent · ⏎ newline"),
                     )
                     .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(self.app_theme().text_dim)
-                            .child("Tab = indent · Enter = newline · ⌘Enter = save"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("cfg-script-cmd")
-                    .w_full()
-                    .min_w_0()
-                    .min_h(px(108.0))
-                    .max_h(px(180.0))
-                    .overflow_y_scroll()
-                    .rounded(px(6.0))
-                    .bg(self.app_theme().canvas_bg)
-                    .border_1()
-                    .border_color(if cmd_focused {
-                        self.app_theme().accent
-                    } else {
-                        self.app_theme().border
-                    })
-                    .flex()
-                    .flex_row()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.active_field = SettingsField::ScriptCommand;
-                        cx.notify();
-                    }))
-                    .child(gutter)
-                    .child(code_area),
-            );
-
-        let form_card = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .p(px(12.0))
-            .rounded(px(8.0))
-            .bg(self.app_theme().surface_bg)
-            .border_1()
-            .border_color(self.app_theme().border_subtle)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .min_w_0()
-                    .gap(px(10.0))
-                    .child(div().w(px(155.0)).flex_shrink_0().child(field_box(
-                        "cfg-script-name",
-                        SettingsField::ScriptName,
-                        "Command Name",
-                        &self.settings.script_name,
-                        "e.g. devup",
-                        active,
-                    )))
-                    .child(div().flex_1().min_w_0().child(field_box(
-                        "cfg-script-desc",
-                        SettingsField::ScriptDescription,
-                        "Description (optional)",
-                        &self.settings.script_description,
-                        "e.g. Build and start app",
-                        active,
-                    ))),
-            )
-            .child(code_editor)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("cfg-script-save")
-                            .px(px(14.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(0x238636))
-                            .text_size(px(12.0))
-                            .text_color(rgb(0xffffff))
-                            .hover(|s| s.bg(rgb(0x2ea043)))
+                        Button::new("cfg-script-save", "Save Script", t)
+                            .primary()
+                            .shortcut("⌘⏎")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.submit_new_script(cx);
-                            }))
-                            .child("Save Script"),
+                            })),
                     ),
             );
 
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(px(6.0));
-
+        let mut list = Panel::new("SAVED SCRIPTS", t);
         if self.config.scripts.is_empty() {
+            list = list.child(self.empty_note(
+                "No scripts yet. Save one above to run it from the sidebar.",
+            ));
+        }
+        for (idx, script) in self.config.scripts.iter().enumerate() {
+            let name_del = script.name.clone();
+            let cmd_run = script.command.clone();
+            let script_edit = script.clone();
+            let title = div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .child(div().text_color(t.cyan).child(script.name.clone()))
+                .child(div().text_color(t.text_muted).child(script.description.clone()));
+            let command = div()
+                .w_full()
+                .overflow_hidden()
+                .text_size(px(11.0))
+                .text_color(t.text_dim)
+                .child(script.command.clone());
+
             list = list.child(
-                div()
-                    .p(px(16.0))
-                    .rounded(px(8.0))
-                    .bg(self.app_theme().chrome_bg)
-                    .border_1()
-                    .border_color(self.app_theme().border_subtle)
-                    .text_size(px(12.0))
-                    .text_color(self.app_theme().text_dim)
-                    .child("No reusable scripts yet. Save one above to run it from the sidebar or type its name like a command."),
+                ListRow::new(("cfg-script-row", idx), title, t)
+                    .icon(Icon::Play, t.cyan)
+                    .detail(command)
+                    .trailing(Button::new(("cfg-run-script", idx), "Run", t).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.run_script(cmd_run.clone(), window, cx);
+                        }),
+                    ))
+                    .trailing(
+                        Button::new(("cfg-edit-script", idx), "Edit", t)
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.script_name = script_edit.name.clone();
+                                this.settings.script_command = script_edit.command.clone();
+                                this.settings.script_description =
+                                    script_edit.description.clone();
+                                this.settings.focus_field(SettingsField::ScriptCommand);
+                                cx.notify();
+                            })),
+                    )
+                    .trailing(
+                        Button::new(("cfg-del-script", idx), "Delete", t)
+                            .danger()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.delete_script(name_del.clone(), cx);
+                            })),
+                    ),
             );
-        } else {
-            for (idx, script) in self.config.scripts.iter().enumerate() {
-                let name_del = script.name.clone();
-                let cmd_run = script.command.clone();
-                let script_edit = script.clone();
-                list = list.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .rounded(px(7.0))
-                        .bg(self.app_theme().chrome_bg)
-                        .border_1()
-                        .border_color(self.app_theme().border_subtle)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .px(px(6.0))
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .bg(rgb(0x132b32))
-                                                .text_size(px(11.5))
-                                                .text_color(rgb(0x39c5cf))
-                                                .child(script.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(self.app_theme().text_muted)
-                                                .child(script.description.clone()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(self.app_theme().text_dim)
-                                        .child(script.command.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .id(("cfg-run-script", idx))
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(5.0))
-                                        .bg(self.app_theme().accent_soft)
-                                        .text_size(px(11.0))
-                                        .text_color(self.app_theme().accent)
-                                        .hover(|s| s.bg(self.app_theme().surface_active))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.run_script(cmd_run.clone(), window, cx);
-                                        }))
-                                        .child("▶ Run"),
-                                )
-                                .child(
-                                    div()
-                                        .id(("cfg-edit-script", idx))
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(5.0))
-                                        .bg(self.app_theme().surface_bg)
-                                        .text_size(px(11.0))
-                                        .text_color(self.app_theme().text)
-                                        .hover(|s| s.bg(self.app_theme().border).text_color(self.app_theme().text))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.settings.script_name = script_edit.name.clone();
-                                            this.settings.script_command = script_edit.command.clone();
-                                            this.settings.script_description =
-                                                script_edit.description.clone();
-                                            this.settings.active_field =
-                                                SettingsField::ScriptCommand;
-                                            cx.notify();
-                                        }))
-                                        .child("Edit"),
-                                )
-                                .child(
-                                    div()
-                                        .id(("cfg-del-script", idx))
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(5.0))
-                                        .bg(self.app_theme().surface_bg)
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(0xff7b72))
-                                        .hover(|s| s.bg(rgb(0x3a1f24)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.delete_script(name_del.clone(), cx);
-                                        }))
-                                        .child("Delete"),
-                                ),
-                        ),
-                );
-            }
         }
 
         div()
@@ -1581,290 +1388,146 @@ impl CaretWorkspace {
             .gap(px(14.0))
             .child(self.section_header(
                 "Reusable Scripts",
-                "Callable as shell commands and from the sidebar · Tab cycles fields, Enter saves.".into(),
+                "Callable as shell commands and from the sidebar · Tab cycles fields, Enter saves."
+                    .into(),
             ))
-            .child(form_card)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(self.app_theme().text_dim)
-                            .child("SAVED SCRIPTS"),
-                    )
-                    .child(list),
-            )
+            .child(editor_panel)
+            .child(list)
     }
 
     fn render_ssh_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let field_box = |id: &'static str,
-                         field: SettingsField,
-                         label: &'static str,
-                         value: &str,
-                         placeholder: &'static str,
-                         active_field: SettingsField| {
-            let focused = active_field == field;
-            let text = if value.is_empty() {
-                placeholder.to_string()
-            } else {
-                value.to_string()
-            };
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(self.app_theme().text_muted)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .id(id)
-                        .px(px(10.0))
-                        .py(px(6.5))
-                        .rounded(px(6.0))
-                        .bg(self.app_theme().canvas_bg)
-                        .border_1()
-                        .border_color(if focused {
-                            self.app_theme().accent
-                        } else {
-                            self.app_theme().border
-                        })
-                        .text_size(px(12.0))
-                        .text_color(if value.is_empty() {
-                            self.app_theme().text_dim
-                        } else {
-                            self.app_theme().text
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.focus_field(field);
-                            cx.notify();
-                        }))
-                        .child(self.render_input_contents(value, placeholder, focused)),
-                )
-        };
-
-        let active = self.settings.active_field;
-        let form_card = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .p(px(12.0))
-            .rounded(px(8.0))
-            .bg(self.app_theme().surface_bg)
-            .border_1()
-            .border_color(self.app_theme().border_subtle)
+        let t = self.app_theme();
+        let form_panel = Panel::new("HOST", t)
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(10.0))
-                    .child(div().w(px(150.0)).child(field_box(
-                        "cfg-ssh-name",
-                        SettingsField::SshName,
-                        "Label",
-                        &self.settings.ssh_name,
-                        "e.g. prod",
-                        active,
-                    )))
-                    .child(div().flex_1().child(field_box(
-                        "cfg-ssh-host",
-                        SettingsField::SshHost,
-                        "Host / IP",
-                        &self.settings.ssh_host,
-                        "e.g. server.example.com",
-                        active,
-                    ))),
+                    .gap(px(8.0))
+                    .child(div().w(px(160.0)).flex_shrink_0().child(
+                        self.input_field(
+                            "cfg-ssh-name",
+                            SettingsField::SshName,
+                            &self.settings.ssh_name,
+                            "e.g. prod",
+                            cx,
+                        )
+                        .label("label"),
+                    ))
+                    .child(div().flex_1().min_w_0().child(
+                        self.input_field(
+                            "cfg-ssh-host",
+                            SettingsField::SshHost,
+                            &self.settings.ssh_host,
+                            "e.g. server.example.com",
+                            cx,
+                        )
+                        .label("host / ip"),
+                    )),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .items_end()
                     .gap(px(8.0))
-                    .child(div().w(px(130.0)).child(field_box(
-                        "cfg-ssh-user",
-                        SettingsField::SshUser,
-                        "User",
-                        &self.settings.ssh_user,
-                        "e.g. root",
-                        active,
-                    )))
-                    .child(div().w(px(74.0)).child(field_box(
-                        "cfg-ssh-port",
-                        SettingsField::SshPort,
-                        "Port",
-                        &self.settings.ssh_port,
-                        "22",
-                        active,
-                    )))
-                    .child(div().flex_1().child(field_box(
-                        "cfg-ssh-id",
-                        SettingsField::SshIdentity,
-                        "Identity File (optional)",
-                        &self.settings.ssh_identity,
-                        "~/.ssh/id_ed25519",
-                        active,
-                    )))
-                    .child(
-                        div()
-                            .id("cfg-ssh-save")
-                            .px(px(12.0))
-                            .py(px(6.5))
-                            .rounded(px(6.0))
-                            .bg(rgb(0x238636))
-                            .text_size(px(12.0))
-                            .text_color(rgb(0xffffff))
-                            .hover(|s| s.bg(rgb(0x2ea043)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.submit_new_ssh(cx);
-                            }))
-                            .child("Save Host"),
+                    .child(div().w(px(130.0)).flex_shrink_0().child(
+                        self.input_field(
+                            "cfg-ssh-user",
+                            SettingsField::SshUser,
+                            &self.settings.ssh_user,
+                            "e.g. root",
+                            cx,
+                        )
+                        .label("user"),
+                    ))
+                    .child(div().w(px(84.0)).flex_shrink_0().child(
+                        self.input_field(
+                            "cfg-ssh-port",
+                            SettingsField::SshPort,
+                            &self.settings.ssh_port,
+                            "22",
+                            cx,
+                        )
+                        .label("port"),
+                    ))
+                    .child(div().flex_1().min_w_0().child(
+                        self.input_field(
+                            "cfg-ssh-id",
+                            SettingsField::SshIdentity,
+                            &self.settings.ssh_identity,
+                            "~/.ssh/id_ed25519",
+                            cx,
+                        )
+                        .label("identity file (optional)"),
+                    )),
+            )
+            .child(
+                div().flex().flex_row().justify_end().child(
+                    Button::new("cfg-ssh-save", "Save Host", t)
+                        .primary()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.submit_new_ssh(cx);
+                        })),
+                ),
+            );
+
+        let mut list = Panel::new("SAVED CONNECTIONS", t);
+        if self.config.ssh_hosts.is_empty() {
+            list = list.child(self.empty_note(
+                "No SSH hosts yet. Save one above for one-click connections.",
+            ));
+        }
+        for (idx, host) in self.config.ssh_hosts.iter().enumerate() {
+            let entry_conn = host.clone();
+            let entry_edit = host.clone();
+            let name_del = host.name.clone();
+            let title = div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .child(div().text_color(t.accent).child(host.name.clone()))
+                .child(div().child(host.display_target()));
+            let command = div()
+                .w_full()
+                .overflow_hidden()
+                .text_size(px(10.5))
+                .text_color(t.text_dim)
+                .child(host.ssh_command());
+
+            list = list.child(
+                ListRow::new(("cfg-ssh-row", idx), title, t)
+                    .icon(Icon::Ssh, t.warning)
+                    .detail(command)
+                    .trailing(Button::new(("cfg-ssh-conn", idx), "Connect", t).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.settings.close();
+                            this.connect_ssh(entry_conn.clone(), window, cx);
+                        }),
+                    ))
+                    .trailing(
+                        Button::new(("cfg-ssh-edit", idx), "Edit", t)
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.ssh_name = entry_edit.name.clone();
+                                this.settings.ssh_host = entry_edit.host.clone();
+                                this.settings.ssh_user = entry_edit.user.clone();
+                                this.settings.ssh_port = if entry_edit.port == 22 {
+                                    String::new()
+                                } else {
+                                    entry_edit.port.to_string()
+                                };
+                                this.settings.ssh_identity = entry_edit.identity_file.clone();
+                                this.settings.focus_field(SettingsField::SshHost);
+                                cx.notify();
+                            })),
+                    )
+                    .trailing(
+                        Button::new(("cfg-ssh-del", idx), "Delete", t)
+                            .danger()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.delete_ssh(name_del.clone(), cx);
+                            })),
                     ),
             );
-
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(px(6.0));
-
-        if self.config.ssh_hosts.is_empty() {
-            list = list.child(
-                div()
-                    .p(px(16.0))
-                    .rounded(px(8.0))
-                    .bg(self.app_theme().chrome_bg)
-                    .border_1()
-                    .border_color(self.app_theme().border_subtle)
-                    .text_size(px(12.0))
-                    .text_color(self.app_theme().text_dim)
-                    .child("No SSH hosts saved yet. Add one above for one-click connections."),
-            );
-        } else {
-            for (idx, host) in self.config.ssh_hosts.iter().enumerate() {
-                let entry_conn = host.clone();
-                let entry_edit = host.clone();
-                let name_del = host.name.clone();
-                list = list.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .rounded(px(7.0))
-                        .bg(self.app_theme().chrome_bg)
-                        .border_1()
-                        .border_color(self.app_theme().border_subtle)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .px(px(6.0))
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .bg(self.app_theme().surface_active)
-                                                .text_size(px(11.5))
-                                                .text_color(self.app_theme().accent)
-                                                .child(host.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(self.app_theme().text)
-                                                .child(host.display_target()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(self.app_theme().text_dim)
-                                        .child(host.ssh_command()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .id(("cfg-ssh-conn", idx))
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(5.0))
-                                        .bg(self.app_theme().accent_soft)
-                                        .text_size(px(11.0))
-                                        .text_color(self.app_theme().accent)
-                                        .hover(|s| s.bg(self.app_theme().surface_active))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.settings.close();
-                                            this.connect_ssh(entry_conn.clone(), window, cx);
-                                        }))
-                                        .child("Connect"),
-                                )
-                                .child(
-                                    div()
-                                        .id(("cfg-ssh-edit", idx))
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(5.0))
-                                        .bg(self.app_theme().surface_bg)
-                                        .text_size(px(11.0))
-                                        .text_color(self.app_theme().text)
-                                        .hover(|s| s.bg(self.app_theme().border).text_color(self.app_theme().text))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.settings.ssh_name = entry_edit.name.clone();
-                                            this.settings.ssh_host = entry_edit.host.clone();
-                                            this.settings.ssh_user = entry_edit.user.clone();
-                                            this.settings.ssh_port = if entry_edit.port == 22 {
-                                                String::new()
-                                            } else {
-                                                entry_edit.port.to_string()
-                                            };
-                                            this.settings.ssh_identity =
-                                                entry_edit.identity_file.clone();
-                                            this.settings.active_field = SettingsField::SshHost;
-                                            cx.notify();
-                                        }))
-                                        .child("Edit"),
-                                )
-                                .child(
-                                    div()
-                                        .id(("cfg-ssh-del", idx))
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(5.0))
-                                        .bg(self.app_theme().surface_bg)
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(0xff7b72))
-                                        .hover(|s| s.bg(rgb(0x3a1f24)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.delete_ssh(name_del.clone(), cx);
-                                        }))
-                                        .child("Delete"),
-                                ),
-                        ),
-                );
-            }
         }
 
         div()
@@ -1875,292 +1538,172 @@ impl CaretWorkspace {
                 "SSH Hosts",
                 format!(
                     "Saved locally in {} · Tab cycles fields, Enter saves.",
-                    config_path().display()
+                    display_path(&config_path())
                 ),
             ))
-            .child(form_card)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(self.app_theme().text_dim)
-                            .child("SAVED CONNECTIONS"),
-                    )
-                    .child(list),
-            )
+            .child(form_panel)
+            .child(list)
     }
 
     fn render_appearance_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pref_row = |title: &'static str, desc: &'static str, control: gpui::AnyElement| {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(14.0))
-                .py(px(11.0))
-                .rounded(px(8.0))
-                .bg(self.app_theme().chrome_bg)
-                .border_1()
-                .border_color(self.app_theme().border_subtle)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(div().text_size(px(12.5)).text_color(self.app_theme().text).child(title))
-                        .child(div().text_size(px(11.0)).text_color(self.app_theme().text_muted).child(desc)),
-                )
-                .child(control)
+        let t = self.app_theme();
+        let pref_row = |id: &'static str,
+                        title: &'static str,
+                        desc: &'static str,
+                        control: gpui::AnyElement| {
+            ListRow::new(id, title, t)
+                .detail(div().text_size(px(10.5)).text_color(t.text_dim).child(desc))
+                .trailing(control)
         };
 
-        let cur_font = self.config.font.size;
-        let font_ctrl = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .id("cfg-font-dec")
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.0))
-                    .bg(self.app_theme().border_subtle)
-                    .text_color(self.app_theme().text)
-                    .hover(|s| s.bg(self.app_theme().border))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.config.font.size = (this.config.font.size - 0.5).max(9.0);
-                        this.save_preferences("Updated font size");
-                        cx.notify();
-                    }))
-                    .child("−"),
+        let font_ctrl = Segmented::new(t)
+            .option(
+                "cfg-font-dec",
+                "−",
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.config.font.size = (this.config.font.size - 0.5).max(9.0);
+                    this.save_preferences("Updated font size");
+                    this.apply_font_to_sessions(cx);
+                    cx.notify();
+                }),
             )
-            .child(
-                div()
-                    .w(px(46.0))
-                    .flex()
-                    .justify_center()
-                    .text_size(px(12.0))
-                    .text_color(self.app_theme().text)
-                    .child(format!("{cur_font:.1}")),
-            )
-            .child(
-                div()
-                    .id("cfg-font-inc")
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.0))
-                    .bg(self.app_theme().border_subtle)
-                    .text_color(self.app_theme().text)
-                    .hover(|s| s.bg(self.app_theme().border))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.config.font.size = (this.config.font.size + 0.5).min(28.0);
-                        this.save_preferences("Updated font size");
-                        cx.notify();
-                    }))
-                    .child("+"),
+            .value(format!("{:.1}", self.config.font.size))
+            .option(
+                "cfg-font-inc",
+                "+",
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.config.font.size = (this.config.font.size + 0.5).min(28.0);
+                    this.save_preferences("Updated font size");
+                    this.apply_font_to_sessions(cx);
+                    cx.notify();
+                }),
             )
             .into_any_element();
 
-        let cur_lh = self.config.font.line_height;
-        let lh_ctrl = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .id("cfg-lh-dec")
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.0))
-                    .bg(self.app_theme().border_subtle)
-                    .text_color(self.app_theme().text)
-                    .hover(|s| s.bg(self.app_theme().border))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.config.font.line_height =
-                            (this.config.font.line_height - 0.05).max(1.0);
-                        this.save_preferences("Updated line height");
-                        cx.notify();
-                    }))
-                    .child("−"),
+        let lh_ctrl = Segmented::new(t)
+            .option(
+                "cfg-lh-dec",
+                "−",
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.config.font.line_height = (this.config.font.line_height - 0.05).max(1.0);
+                    this.save_preferences("Updated line height");
+                    this.apply_font_to_sessions(cx);
+                    cx.notify();
+                }),
             )
-            .child(
-                div()
-                    .w(px(46.0))
-                    .flex()
-                    .justify_center()
-                    .text_size(px(12.0))
-                    .text_color(self.app_theme().text)
-                    .child(format!("{cur_lh:.2}")),
-            )
-            .child(
-                div()
-                    .id("cfg-lh-inc")
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.0))
-                    .bg(self.app_theme().border_subtle)
-                    .text_color(self.app_theme().text)
-                    .hover(|s| s.bg(self.app_theme().border))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.config.font.line_height =
-                            (this.config.font.line_height + 0.05).min(2.0);
-                        this.save_preferences("Updated line height");
-                        cx.notify();
-                    }))
-                    .child("+"),
+            .value(format!("{:.2}", self.config.font.line_height))
+            .option(
+                "cfg-lh-inc",
+                "+",
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.config.font.line_height = (this.config.font.line_height + 0.05).min(2.0);
+                    this.save_preferences("Updated line height");
+                    this.apply_font_to_sessions(cx);
+                    cx.notify();
+                }),
             )
             .into_any_element();
 
         let cur_style = self.config.terminal.cursor_style;
-        let seg_btn = |id: &'static str, label: &'static str, style: CursorStyleConfig| {
-            let active = cur_style == style;
-            div()
-                .id(id)
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(5.0))
-                .bg(if active { self.app_theme().accent_soft } else { self.app_theme().surface_bg })
-                .border_1()
-                .border_color(if active {
-                    self.app_theme().accent
-                } else {
-                    self.app_theme().border
-                })
-                .text_size(px(11.5))
-                .text_color(if active {
-                    self.app_theme().accent
-                } else {
-                    self.app_theme().text_muted
-                })
-                .hover(|s| s.bg(self.app_theme().surface_hover).text_color(self.app_theme().text))
-                .on_click(cx.listener(move |this, _, _, cx| {
+        let mut cursor_ctrl = Segmented::new(t);
+        for (id, label, style) in [
+            ("cfg-cur-beam", "beam", CursorStyleConfig::Beam),
+            ("cfg-cur-block", "block", CursorStyleConfig::Block),
+            ("cfg-cur-under", "underline", CursorStyleConfig::Underline),
+        ] {
+            cursor_ctrl = cursor_ctrl.option(
+                id,
+                label,
+                cur_style == style,
+                cx.listener(move |this, _, _, cx| {
                     this.config.terminal.cursor_style = style;
                     this.save_preferences("Updated cursor style");
                     cx.notify();
-                }))
-                .child(label)
-        };
-        let cursor_ctrl = div()
-            .flex()
-            .flex_row()
-            .gap(px(5.0))
-            .child(seg_btn("cfg-cur-beam", "Beam", CursorStyleConfig::Beam))
-            .child(seg_btn("cfg-cur-block", "Block", CursorStyleConfig::Block))
-            .child(seg_btn("cfg-cur-under", "Underline", CursorStyleConfig::Underline))
-            .into_any_element();
+                }),
+            );
+        }
 
-        let ghost_on = self.config.intel.enable_ghost_text;
-        let ghost_ctrl = div()
-            .id("cfg-toggle-ghost")
-            .px(px(11.0))
-            .py(px(4.0))
-            .rounded_full()
-            .bg(if ghost_on { gpui::Hsla::from(rgb(0x238636)) } else { self.app_theme().border_subtle })
-            .text_size(px(11.0))
-            .text_color(rgb(0xffffff))
-            .hover(|s| s.bg(if ghost_on { gpui::Hsla::from(rgb(0x2ea043)) } else { self.app_theme().border }))
+        let ghost_ctrl = Toggle::new("cfg-toggle-ghost", self.config.intel.enable_ghost_text, t)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.config.intel.enable_ghost_text = !this.config.intel.enable_ghost_text;
                 this.save_preferences("Updated ghost text preference");
                 cx.notify();
             }))
-            .child(if ghost_on { "On" } else { "Off" })
             .into_any_element();
 
-        let sugg_on = self.config.intel.enable_history_suggestions;
-        let sugg_ctrl = div()
-            .id("cfg-toggle-sugg")
-            .px(px(11.0))
-            .py(px(4.0))
-            .rounded_full()
-            .bg(if sugg_on { gpui::Hsla::from(rgb(0x238636)) } else { self.app_theme().border_subtle })
-            .text_size(px(11.0))
-            .text_color(rgb(0xffffff))
-            .hover(|s| s.bg(if sugg_on { gpui::Hsla::from(rgb(0x2ea043)) } else { self.app_theme().border }))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.config.intel.enable_history_suggestions =
-                    !this.config.intel.enable_history_suggestions;
-                this.save_preferences("Updated suggestions preference");
-                cx.notify();
-            }))
-            .child(if sugg_on { "On" } else { "Off" })
-            .into_any_element();
+        let sugg_ctrl = Toggle::new(
+            "cfg-toggle-sugg",
+            self.config.intel.enable_history_suggestions,
+            t,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.config.intel.enable_history_suggestions =
+                !this.config.intel.enable_history_suggestions;
+            this.save_preferences("Updated suggestions preference");
+            cx.notify();
+        }))
+        .into_any_element();
 
         // Predefined Color Theme Gallery (8 Dark + 8 Light)
         let cur_bg = self.config.theme.background.to_lowercase();
-        let mut dark_grid = div().flex().flex_row().flex_wrap().gap(px(8.0));
-        let mut light_grid = div().flex().flex_row().flex_wrap().gap(px(8.0));
+        let grid = || div().flex().flex_row().flex_wrap().gap(px(4.0));
+        let mut dark_grid = grid();
+        let mut light_grid = grid();
         for (idx, preset) in PRESET_THEMES.iter().enumerate() {
             let is_active = preset.background.to_lowercase() == cur_bg;
-            let bg_hex = parse_hex_color(preset.background).unwrap_or(0x0d1117);
-            let fg_hex = parse_hex_color(preset.foreground).unwrap_or(0xe6edf3);
-            let red_hex = parse_hex_color(preset.ansi[1]).unwrap_or(0xff7b72);
-            let grn_hex = parse_hex_color(preset.ansi[2]).unwrap_or(0x3fb950);
-            let ylw_hex = parse_hex_color(preset.ansi[3]).unwrap_or(0xd29922);
-            let blu_hex = parse_hex_color(preset.ansi[4]).unwrap_or(0x58a6ff);
-            let mag_hex = parse_hex_color(preset.ansi[5]).unwrap_or(0xbc8cff);
+            let hex = |value: &str| rgb(parse_hex_color(value).unwrap_or(0x808080));
             let theme_cfg = preset.to_theme_config();
             let preset_name = preset.name;
 
-            let card = div()
-                .id(("cfg-theme", idx))
-                .w(px(132.0))
-                .p(px(8.0))
-                .rounded(px(7.0))
-                .bg(rgb(bg_hex))
-                .border_1()
-                .border_color(if is_active {
-                    self.app_theme().accent
-                } else {
-                    self.app_theme().border
-                })
+            let mut swatches = div().flex().flex_row().h(px(6.0));
+            for color in &preset.ansi[1..7] {
+                swatches = swatches.child(div().flex_1().h_full().bg(hex(color)));
+            }
+
+            let preview = div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .hover(|s| s.border_color(self.app_theme().accent))
+                .gap(px(4.0))
+                .p(px(8.0))
+                .rounded(px(RADIUS))
+                .border_1()
+                .border_color(t.border)
+                .bg(hex(preset.background))
+                .text_size(px(10.5))
+                .text_color(hex(preset.foreground))
+                .child(preset.name)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(5.0))
+                        .child(div().text_color(hex(preset.accent)).child("❯"))
+                        .child("ls")
+                        .child(div().text_color(hex(preset.ansi[2])).child("run.sh")),
+                )
+                .child(swatches);
+
+            // The ring is always laid out, so selecting a theme shifts nothing.
+            let card = div()
+                .id(("cfg-theme", idx))
+                .w(px(134.0))
+                .p(px(1.0))
+                .rounded(px(RADIUS + 2.0))
+                .border_2()
+                .border_color(if is_active { t.accent } else { transparent_black() })
+                .cursor_pointer()
+                .hover(move |s| if is_active { s } else { s.border_color(t.text_dim) })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.config.theme = theme_cfg.clone();
                     this.apply_theme_to_sessions(cx);
                     this.save_preferences(&format!("Applied theme '{preset_name}'"));
                     cx.notify();
                 }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(3.5))
-                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(red_hex)))
-                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(ylw_hex)))
-                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(grn_hex)))
-                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(blu_hex)))
-                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(mag_hex))),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(rgb(fg_hex))
-                        .child(preset.name),
-                );
+                .child(preview);
 
             if preset.is_light {
                 light_grid = light_grid.child(card);
@@ -2172,44 +1715,94 @@ impl CaretWorkspace {
         div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(14.0))
             .child(self.section_header(
                 "Appearance & Themes",
                 format!(
                     "16 predefined themes (8 dark, 8 light) · saved to {}",
-                    config_path().display()
+                    display_path(&config_path())
                 ),
             ))
+            .child(Panel::new("DARK THEMES", t).child(dark_grid))
+            .child(Panel::new("LIGHT THEMES", t).child(light_grid))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(self.app_theme().text_dim)
-                            .child("DARK THEMES (8)"),
-                    )
-                    .child(dark_grid),
+                Panel::new("TERMINAL", t)
+                    .child(pref_row(
+                        "cfg-row-font",
+                        "Font size",
+                        "Cell text size in points",
+                        font_ctrl,
+                    ))
+                    .child(pref_row(
+                        "cfg-row-lh",
+                        "Line height",
+                        "Vertical spacing between rows",
+                        lh_ctrl,
+                    ))
+                    .child(pref_row(
+                        "cfg-row-cursor",
+                        "Cursor style",
+                        "Shape of the focused cursor",
+                        cursor_ctrl.into_any_element(),
+                    ))
+                    .child(pref_row(
+                        "cfg-row-ghost",
+                        "Inline ghost text",
+                        "Grey completion hint after the cursor",
+                        ghost_ctrl,
+                    ))
+                    .child(pref_row(
+                        "cfg-row-sugg",
+                        "Autocomplete popover",
+                        "Ranked suggestions while typing",
+                        sugg_ctrl,
+                    )),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(self.app_theme().text_dim)
-                            .child("LIGHT THEMES (8)"),
-                    )
-                    .child(light_grid),
-            )
-            .child(pref_row("Font Size", "Monospace cell text size in points", font_ctrl))
-            .child(pref_row("Line Height", "Vertical spacing multiplier between rows", lh_ctrl))
-            .child(pref_row("Cursor Style", "Default shape for focused terminal cursor", cursor_ctrl))
-            .child(pref_row("Inline Ghost Text", "Show grey completion hints after the cursor", ghost_ctrl))
-            .child(pref_row("Autocomplete Popover", "Show fuzzy-ranked suggestions while typing", sugg_ctrl))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn editor(text: &str, cursor: usize) -> SettingsState {
+        SettingsState {
+            active_field: SettingsField::ScriptCommand,
+            script_command: text.to_string(),
+            cursor,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn up_and_down_keep_the_column_across_a_short_line() {
+        let mut state = editor("abcdef\nx\nabcdef", 4);
+        state.move_down();
+        assert_eq!(state.cursor, 8);
+        state.move_down();
+        assert_eq!(state.cursor, 13);
+        state.move_up();
+        state.move_up();
+        assert_eq!(state.cursor, 4);
+    }
+
+    #[test]
+    fn home_end_and_delete_work_on_the_current_line() {
+        let mut state = editor("one\ntwo words\nthree", 7);
+        state.move_home();
+        assert_eq!(state.cursor, 4);
+        state.move_end();
+        assert_eq!(state.cursor, 13);
+        state.delete_to_start();
+        assert_eq!(state.script_command, "one\n\nthree");
+        state.delete_to_start();
+        assert_eq!(state.script_command, "one\nthree");
+    }
+
+    #[test]
+    fn vertical_movement_respects_multibyte_characters() {
+        let mut state = editor("héllo\nwörld", 3);
+        state.move_down();
+        assert_eq!(&state.script_command[..state.cursor], "héllo\nwö");
     }
 }

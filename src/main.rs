@@ -53,7 +53,7 @@ fn main() {
             .expect("failed to start background intelligence runtime"),
     );
 
-    let app = application();
+    let app = application().with_assets(crate::ui::icons::Assets);
     app.on_reopen({
         let reopen_intel = Arc::clone(&intel);
         move |cx: &mut App| {

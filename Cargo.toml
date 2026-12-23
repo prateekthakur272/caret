@@ -3,7 +3,7 @@ name = "caret"
 version = "0.1.0"
 edition = "2024"
 description = "High-performance cross-platform GPU-accelerated interactive terminal emulator"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [dependencies]
 # UI & GPU Rendering
@@ -33,6 +33,13 @@ tree-sitter-bash = "0.25.1"
 
 # Error handling & logging
 anyhow = "1.0"
+
+# Offscreen rendering for the documentation screenshots (`src/ui/screenshots.rs`).
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }
+gpui_platform = { version = "0.3.0", features = ["test-support"] }
+gpui_platform_apple = { version = "0.3.0", features = ["font-kit"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.release]
 lto = "thin"

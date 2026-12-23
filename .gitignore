@@ -16,3 +16,4 @@ Thumbs.db
 *.db-shm
 .env
 .env.*
+/dist

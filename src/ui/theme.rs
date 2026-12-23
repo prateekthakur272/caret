@@ -10,7 +10,6 @@ use crate::engine::{ThemeConfig, parse_hex_color};
 /// Cohesive UI surface & accent colors derived from the active terminal theme.
 #[derive(Debug, Clone, Copy)]
 pub struct AppTheme {
-    pub is_light: bool,
     pub shell_bg: Hsla,
     pub chrome_bg: Hsla,
     pub canvas_bg: Hsla,
@@ -28,6 +27,7 @@ pub struct AppTheme {
     pub warning: Hsla,
     pub danger: Hsla,
     pub git: Hsla,
+    pub cyan: Hsla,
 }
 
 impl AppTheme {
@@ -39,6 +39,7 @@ impl AppTheme {
         let green = parse_hex_color(&cfg.ansi[2]).unwrap_or(0x3fb950);
         let yellow = parse_hex_color(&cfg.ansi[3]).unwrap_or(0xd29922);
         let magenta = parse_hex_color(&cfg.ansi[5]).unwrap_or(0xbc8cff);
+        let cyan = parse_hex_color(&cfg.ansi[6]).unwrap_or(0x39c5cf);
 
         let r = ((bg >> 16) & 0xff) as f32;
         let g = ((bg >> 8) & 0xff) as f32;
@@ -59,22 +60,20 @@ impl AppTheme {
             (rr << 16) | (rg << 8) | rb
         };
 
-        let anchor_dark = if is_light { 0x000000 } else { 0xffffff };
         let anchor_bg = if is_light { 0xffffff } else { 0x000000 };
 
         let shell_bg = mix(bg, anchor_bg, if is_light { 0.08 } else { 0.30 });
-        let chrome_bg = mix(bg, if is_light { 0x000000 } else { 0xffffff }, if is_light { 0.04 } else { 0.03 });
-        let surface_bg = mix(bg, anchor_dark, if is_light { 0.07 } else { 0.06 });
-        let surface_hover = mix(bg, anchor_dark, if is_light { 0.11 } else { 0.11 });
-        let surface_active = mix(bg, accent, if is_light { 0.16 } else { 0.22 });
-        let border = mix(bg, anchor_dark, if is_light { 0.18 } else { 0.18 });
-        let border_subtle = mix(bg, anchor_dark, if is_light { 0.11 } else { 0.10 });
-        let text_muted = mix(fg, bg, 0.34);
-        let text_dim = mix(fg, bg, 0.56);
+        let chrome_bg = mix(bg, 0x000000, if is_light { 0.05 } else { 0.18 });
+        let surface_bg = mix(bg, fg, 0.05);
+        let surface_hover = mix(bg, fg, 0.09);
+        let surface_active = mix(bg, accent, 0.18);
+        let border = mix(bg, fg, 0.17);
+        let border_subtle = mix(bg, fg, 0.13);
+        let text_muted = mix(fg, bg, 0.30);
+        let text_dim = mix(fg, bg, 0.48);
         let accent_soft = mix(bg, accent, if is_light { 0.14 } else { 0.20 });
 
         Self {
-            is_light,
             shell_bg: rgb(shell_bg).into(),
             chrome_bg: rgb(chrome_bg).into(),
             canvas_bg: rgb(bg).into(),
@@ -92,6 +91,7 @@ impl AppTheme {
             warning: rgb(yellow).into(),
             danger: rgb(red).into(),
             git: rgb(magenta).into(),
+            cyan: rgb(cyan).into(),
         }
     }
 }

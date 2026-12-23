@@ -128,6 +128,9 @@ impl LocalPtyTransport {
         for (k, v) in &config.env {
             cmd.env(k, v);
         }
+        // Inherited when Caret is launched from a Caret shell; it would make the
+        // new shell skip integration.
+        cmd.env_remove("CARET_SHELL_INTEGRATION");
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "caret");

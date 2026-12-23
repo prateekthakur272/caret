@@ -11,14 +11,6 @@ __caret_osc7() {
   printf '\033]7;file://%s%s\007' "${HOST:-localhost}" "${pwd_url}"
 }
 
-__caret_git_branch() {
-  local branch
-  branch=$(command git symbolic-ref --short HEAD 2>/dev/null || command git rev-parse --short HEAD 2>/dev/null)
-  if [[ -n "$branch" ]]; then
-    printf '  %%K{53}%%F{176} ⎇ %s %%f%%k' "$branch"
-  fi
-}
-
 __caret_first_prompt=1
 
 __caret_precmd() {
@@ -33,12 +25,12 @@ __caret_precmd() {
   fi
   __caret_first_prompt=0
 
-  local arrow_color="114"
+  # Path and git details live in the pane header, so the prompt is just the caret.
+  local arrow_color="green"
   if (( exit_code != 0 )); then
-    arrow_color="203"
+    arrow_color="red"
   fi
-  local git_info="$(__caret_git_branch)"
-  PROMPT="${leading}"$'%K{236}%F{75} %~ %f%k'"${git_info}"$'\n%F{'"${arrow_color}"$'}❯%f %{\033]133;B\007%}'
+  PROMPT="${leading}"$'%F{'"${arrow_color}"$'}❯%f %{\033]133;B\007%}'
 }
 
 __caret_preexec() {

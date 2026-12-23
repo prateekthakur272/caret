@@ -46,12 +46,19 @@ pub struct TerminalElement {
     padding_y: f32,
     ghost_text: Option<String>,
     cursor_visible: bool,
+    h_offset: usize,
     metrics_out: Rc<Cell<Option<CellMetrics>>>,
     copy_regions_out: Rc<RefCell<Vec<CopyBlockRegion>>>,
     on_resize: Rc<dyn Fn(TerminalSize)>,
 }
 
 impl TerminalElement {
+    /// Show the grid starting at this column.
+    pub fn scrolled_to(mut self, h_offset: usize) -> Self {
+        self.h_offset = h_offset;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         snapshot: GridSnapshot,
@@ -75,6 +82,7 @@ impl TerminalElement {
             padding_y,
             ghost_text,
             cursor_visible,
+            h_offset: 0,
             metrics_out,
             copy_regions_out,
             on_resize,
@@ -113,6 +121,8 @@ impl TerminalElement {
 
 /// Prepaint payload holding computed cell metrics and shaped rows.
 pub struct TerminalPrepaint {
+    /// Grid columns on screen.
+    columns: std::ops::Range<usize>,
     cell_width: Pixels,
     cell_height: Pixels,
     shaped_rows: Vec<ShapedLine>,
@@ -158,9 +168,13 @@ impl Element for TerminalElement {
         let cols = (inner_w / f32::from(cell_width)).floor().max(1.0) as u16;
         let rows = (inner_h / f32::from(cell_height)).floor().max(1.0) as u16;
 
+        let first = self.h_offset.min(self.snapshot.cols.saturating_sub(cols as usize));
+        let columns = first..self.snapshot.cols.min(first + cols as usize);
+        let cursor_col = self.snapshot.cursor.col.saturating_sub(first);
+
         // Popover is rendered inside the pane's `relative()` container, so use pane-local coords.
         let cursor_origin = point(
-            px(self.padding_x) + cell_width * (self.snapshot.cursor.col as f32),
+            px(self.padding_x) + cell_width * (cursor_col as f32),
             px(self.padding_y) + cell_height * (self.snapshot.cursor.row as f32),
         );
 
@@ -174,6 +188,7 @@ impl Element for TerminalElement {
             cursor_origin,
         }));
 
+        // The session decides whether the grid should be wider than this.
         if cols as usize != self.snapshot.cols || rows as usize != self.snapshot.rows {
             (self.on_resize)(TerminalSize {
                 cols,
@@ -190,7 +205,7 @@ impl Element for TerminalElement {
 
         for row in 0..snap.rows {
             let row_start = row * snap.cols;
-            let row_cells = &snap.cells[row_start..row_start + snap.cols];
+            let row_cells = &snap.cells[row_start + columns.start..row_start + columns.end];
 
             // Trim trailing blank default cells to avoid shaping unnecessary whitespace.
             let last_non_blank = row_cells
@@ -214,7 +229,7 @@ impl Element for TerminalElement {
             let mut runs: Vec<TextRun> = Vec::with_capacity(16);
 
             // Build row plain text once when highlighting is active (skipped in TUI alt screen).
-            let row_text = if !snap.alternate_screen {
+            let row_text = if !snap.alternate_screen && columns.start == 0 {
                 let mut s = String::with_capacity(last_non_blank);
                 for cell in &row_cells[..last_non_blank] {
                     if cell.wide_spacer {
@@ -317,6 +332,7 @@ impl Element for TerminalElement {
         }
 
         TerminalPrepaint {
+            columns,
             cell_width,
             cell_height,
             shaped_rows,
@@ -345,11 +361,12 @@ impl Element for TerminalElement {
         // 2. Batched non-default cell background quads & selection highlights
         for row in 0..snap.rows {
             let row_start = row * snap.cols;
-            let row_cells = &snap.cells[row_start..row_start + snap.cols];
+            let row_cells = &snap.cells
+                [row_start + prepaint.columns.start..row_start + prepaint.columns.end];
             let y = origin_y + ch * (row as f32);
 
             let mut col = 0;
-            while col < snap.cols {
+            while col < row_cells.len() {
                 let cell = &row_cells[col];
                 let effective_bg = if cell.selected {
                     snap.selection_color
@@ -362,7 +379,7 @@ impl Element for TerminalElement {
                 }
                 let run_start = col;
                 col += 1;
-                while col < snap.cols {
+                while col < row_cells.len() {
                     let next = &row_cells[col];
                     let next_bg = if next.selected {
                         snap.selection_color
@@ -374,62 +391,25 @@ impl Element for TerminalElement {
                     }
                     col += 1;
                 }
-                let is_caret_path_pill = effective_bg.to_u32() == 0x303030;
-                let is_caret_git_pill = effective_bg.to_u32() == 0x5f005f;
-                let is_selected_run = row_cells[run_start].selected;
+                let quad_bounds = Bounds::new(
+                    point(origin_x + cw * (run_start as f32), y),
+                    size(cw * ((col - run_start) as f32), ch),
+                );
+                window.paint_quad(fill(quad_bounds, hsla_from_rgb(effective_bg)));
+            }
+        }
 
-                let bg_u32 = snap.default_bg.to_u32();
-                let luma = 0.299 * (((bg_u32 >> 16) & 0xff) as f32)
-                    + 0.587 * (((bg_u32 >> 8) & 0xff) as f32)
-                    + 0.114 * ((bg_u32 & 0xff) as f32);
-                let is_light_bg = luma > 140.0;
-
-                if !is_selected_run && (is_caret_path_pill || is_caret_git_pill) {
-                    // Subtle 1px divider centered in the breathing row above each prompt block.
-                    if is_caret_path_pill && run_start == 0 && row > 0 && !snap.alternate_screen {
-                        let divider_w = (bounds.size.width - px(self.padding_x * 2.0)).max(px(0.0));
-                        let divider_bounds = Bounds::new(
-                            point(origin_x, y - ch * 0.5),
-                            size(divider_w, px(1.0)),
-                        );
-                        let div_color = if is_light_bg {
-                            rgb(0xd6ceb8)
-                        } else {
-                            rgb(0x1f252e)
-                        };
-                        window.paint_quad(fill(divider_bounds, div_color));
-                    }
-
-                    let inset_y = px(0.5);
-                    let extra_x = if is_caret_git_pill { px(5.0) } else { px(3.0) };
-                    let pill_h = (ch - inset_y * 2.0).max(px(6.0));
-                    let quad_bounds = Bounds::new(
-                        point(origin_x + cw * (run_start as f32) - extra_x, y + inset_y),
-                        size(cw * ((col - run_start) as f32) + extra_x * 2.0, pill_h),
-                    );
-                    let (fill_c, border_c) = if is_light_bg {
-                        if is_caret_path_pill {
-                            (rgb(0xe8e1cf), rgb(0xd0c7b0))
-                        } else {
-                            (rgb(0xeadfee), rgb(0xcbb9d6))
-                        }
-                    } else if is_caret_path_pill {
-                        (rgb(0x21262d), rgb(0x30363d))
-                    } else {
-                        (rgb(0x251d33), rgb(0x533f7a))
-                    };
-                    let mut quad = fill(quad_bounds, fill_c);
-                    quad.corner_radii = gpui::Corners::all(pill_h * 0.5);
-                    quad.border_widths = gpui::Edges::all(px(1.0));
-                    quad.border_color = border_c.into();
-                    window.paint_quad(quad);
-                } else {
-                    let quad_bounds = Bounds::new(
-                        point(origin_x + cw * (run_start as f32), y),
-                        size(cw * ((col - run_start) as f32), ch),
-                    );
-                    window.paint_quad(fill(quad_bounds, hsla_from_rgb(effective_bg)));
-                }
+        // 2.5. Light rule between one command's output and the next prompt
+        if !snap.alternate_screen {
+            let mut rule = hsla_from_rgb(snap.default_fg);
+            rule.a = 0.14;
+            let width = (bounds.size.width - px(self.padding_x * 2.0)).max(px(0.0));
+            for row in divider_rows((0..snap.rows).map(|row| row_text(snap, row))) {
+                let y = origin_y + ch * (row as f32 + 0.5);
+                window.paint_quad(fill(
+                    Bounds::new(point(origin_x, y), size(width, px(1.0))),
+                    rule,
+                ));
             }
         }
 
@@ -488,8 +468,11 @@ impl Element for TerminalElement {
         *self.copy_regions_out.borrow_mut() = regions;
 
         // 4. Inline ghost text right after the cursor
+        let cursor_on_screen = prepaint.columns.contains(&snap.cursor.col);
+        let cursor_col = snap.cursor.col.saturating_sub(prepaint.columns.start);
         if let Some(ghost) = &self.ghost_text
             && !ghost.is_empty()
+            && cursor_on_screen
         {
             let ghost_color: Hsla = rgb(0x6e7681).into();
             let run = TextRun {
@@ -506,14 +489,14 @@ impl Element for TerminalElement {
                 &[run],
                 None,
             );
-            let gx = origin_x + cw * (snap.cursor.col as f32);
+            let gx = origin_x + cw * (cursor_col as f32);
             let gy = origin_y + ch * (snap.cursor.row as f32);
             let _ = shaped_ghost.paint(point(gx, gy), ch, gpui::TextAlign::Left, None, window, cx);
         }
 
         // 5. Cursor
-        if self.cursor_visible && snap.cursor.shape != CursorShape::Hidden {
-            let cx_pos = origin_x + cw * (snap.cursor.col as f32);
+        if self.cursor_visible && cursor_on_screen && snap.cursor.shape != CursorShape::Hidden {
+            let cx_pos = origin_x + cw * (cursor_col as f32);
             let cy_pos = origin_y + ch * (snap.cursor.row as f32);
             let cursor_hsla = hsla_from_rgb(snap.cursor_color);
 
@@ -664,41 +647,60 @@ fn fill_range(colors: &mut [Option<u32>], start: usize, end: usize, color: u32) 
     }
 }
 
+/// Visible text of one grid row, without trailing blanks.
+fn row_text(snap: &GridSnapshot, row: usize) -> String {
+    let start = row * snap.cols;
+    let end = (start + snap.cols).min(snap.cells.len());
+    let mut s = String::with_capacity(snap.cols);
+    for cell in &snap.cells[start..end] {
+        if cell.wide_spacer {
+            continue;
+        }
+        s.push(if cell.c == '\0' { ' ' } else { cell.c });
+    }
+    s.trim_end().to_string()
+}
+
+fn is_prompt_row(line: &str) -> bool {
+    line == "❯" || line.starts_with("❯ ")
+}
+
+/// Blank rows that separate a finished block from the prompt below it.
+///
+/// Requiring the blank row keeps the rule off text, and off the `❯` markers
+/// that interactive menus print directly under their question.
+fn divider_rows(lines: impl Iterator<Item = String>) -> Vec<usize> {
+    let mut rows = Vec::new();
+    let mut previous_blank = false;
+    for (row, line) in lines.enumerate() {
+        // A blank top row has nothing above it to separate.
+        if previous_blank && row > 1 && is_prompt_row(&line) {
+            rows.push(row - 1);
+        }
+        previous_blank = line.is_empty();
+    }
+    rows
+}
+
 /// Extract `(command_row, output_text)` for each visible command block that has output.
 fn extract_command_blocks(snap: &GridSnapshot) -> Vec<(usize, String)> {
     let mut blocks = Vec::new();
-    let is_pill_row = |row: usize| -> bool {
-        let idx = row * snap.cols;
-        snap.cells.get(idx).is_some_and(|c| c.bg.to_u32() == 0x303030)
-    };
-    let row_to_string = |row: usize| -> String {
-        let start = row * snap.cols;
-        let end = (start + snap.cols).min(snap.cells.len());
-        let mut s = String::with_capacity(snap.cols);
-        for cell in &snap.cells[start..end] {
-            if cell.wide_spacer {
-                continue;
-            }
-            s.push(if cell.c == '\0' { ' ' } else { cell.c });
-        }
-        s.trim_end().to_string()
-    };
-
     let mut row = 0;
     while row < snap.rows {
-        let line = row_to_string(row);
+        let line = row_text(snap, row);
         if line.starts_with("❯ ") && line[("❯ ".len())..].trim().is_empty() == false {
             let cmd_row = row;
             let mut end_row = row + 1;
             while end_row < snap.rows {
-                if is_pill_row(end_row) {
+                let next = row_text(snap, end_row);
+                if is_prompt_row(&next) {
                     break;
                 }
                 end_row += 1;
             }
             // Don't attach a Copy button to an empty/still-unrun bottom prompt with no output.
             let mut out_lines: Vec<String> = ((cmd_row + 1)..end_row)
-                .map(row_to_string)
+                .map(|row| row_text(snap, row))
                 .collect();
             while out_lines.last().is_some_and(|l| l.is_empty()) {
                 out_lines.pop();
@@ -715,4 +717,26 @@ fn extract_command_blocks(snap: &GridSnapshot) -> Vec<(usize, String)> {
         }
     }
     blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::divider_rows;
+
+    fn rows(lines: &[&str]) -> Vec<usize> {
+        divider_rows(lines.iter().map(|line| line.to_string()))
+    }
+
+    #[test]
+    fn rules_each_blank_row_above_a_prompt() {
+        assert_eq!(
+            rows(&["❯ ls", "a.rs", "", "❯ pwd", "/tmp", "", "❯"]),
+            vec![2, 5]
+        );
+    }
+
+    #[test]
+    fn ignores_menu_markers_and_the_top_of_the_screen() {
+        assert_eq!(rows(&["", "❯ ls", "? pick one", "❯ first"]), Vec::<usize>::new());
+    }
 }
