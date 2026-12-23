@@ -422,6 +422,8 @@ fn capture_docs_screenshots() {
         (SettingsTab::Scripts, "settings-scripts"),
         (SettingsTab::Ssh, "settings-ssh"),
         (SettingsTab::Appearance, "settings-appearance"),
+        (SettingsTab::Developer, "settings-developer"),
+        (SettingsTab::Report, "settings-report"),
     ] {
         studio.with(|ws, _, cx| ws.open_settings(tab, cx));
         studio.shot(name);

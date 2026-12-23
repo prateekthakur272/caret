@@ -28,6 +28,8 @@ pub enum SettingsTab {
     Scripts,
     Ssh,
     Appearance,
+    Developer,
+    Report,
 }
 
 /// Which text input inside the Settings modal currently has focus.
@@ -83,7 +85,7 @@ impl SettingsState {
             SettingsTab::Paths => SettingsField::PathInput,
             SettingsTab::Scripts => SettingsField::ScriptName,
             SettingsTab::Ssh => SettingsField::SshName,
-            SettingsTab::Appearance => SettingsField::PathInput,
+            _ => SettingsField::PathInput,
         };
         self.select_all = false;
         self.cursor = self.active_input_len();
@@ -335,7 +337,7 @@ impl SettingsState {
             (SettingsTab::Ssh, SettingsField::SshUser) => SettingsField::SshPort,
             (SettingsTab::Ssh, SettingsField::SshPort) => SettingsField::SshIdentity,
             (SettingsTab::Ssh, _) => SettingsField::SshName,
-            (SettingsTab::Appearance, f) => f,
+            (_, f) => f,
         };
         self.select_all = false;
         self.cursor = self.active_input_len();
@@ -382,8 +384,17 @@ impl CaretWorkspace {
         #[cfg(not(target_os = "macos"))]
         let cmd = mods.control;
 
+        if !self.settings.tab.has_fields() {
+            if key == "escape" {
+                self.settings.close();
+                self.refocus_active(window, cx);
+                cx.notify();
+            }
+            return;
+        }
+
         // Clipboard & Select-All shortcuts
-        if self.settings.tab != SettingsTab::Appearance && cmd {
+        if cmd {
             match key {
                 "a" => {
                     self.settings.select_all = true;
@@ -472,70 +483,49 @@ impl CaretWorkspace {
                     }
                 }
                 SettingsTab::Ssh => self.submit_new_ssh(cx),
-                SettingsTab::Appearance => {}
+                _ => {}
             },
             "left" => {
-                if self.settings.tab != SettingsTab::Appearance {
-                    self.settings.move_left();
-                    cx.notify();
-                }
+                self.settings.move_left();
+                cx.notify();
             }
             "right" => {
-                if self.settings.tab != SettingsTab::Appearance {
-                    self.settings.move_right();
-                    cx.notify();
-                }
+                self.settings.move_right();
+                cx.notify();
             }
             "up" => {
-                if self.settings.tab != SettingsTab::Appearance {
-                    self.settings.move_up();
-                    cx.notify();
-                }
+                self.settings.move_up();
+                cx.notify();
             }
             "down" => {
-                if self.settings.tab != SettingsTab::Appearance {
-                    self.settings.move_down();
-                    cx.notify();
-                }
+                self.settings.move_down();
+                cx.notify();
             }
             "home" => {
-                if self.settings.tab != SettingsTab::Appearance {
-                    self.settings.move_home();
-                    cx.notify();
-                }
+                self.settings.move_home();
+                cx.notify();
             }
             "end" => {
-                if self.settings.tab != SettingsTab::Appearance {
-                    self.settings.move_end();
-                    cx.notify();
-                }
+                self.settings.move_end();
+                cx.notify();
             }
             "backspace" => {
-                if self.settings.tab != SettingsTab::Appearance {
-                    if mods.alt {
-                        self.settings.delete_word_back();
-                    } else {
-                        self.settings.backspace();
-                    }
-                    cx.notify();
+                if mods.alt {
+                    self.settings.delete_word_back();
+                } else {
+                    self.settings.backspace();
                 }
+                cx.notify();
             }
             "delete" => {
-                if self.settings.tab != SettingsTab::Appearance {
-                    self.settings.delete_forward();
-                    cx.notify();
-                }
+                self.settings.delete_forward();
+                cx.notify();
             }
             "space" => {
-                if self.settings.tab != SettingsTab::Appearance {
-                    self.settings.insert_text(" ");
-                    cx.notify();
-                }
+                self.settings.insert_text(" ");
+                cx.notify();
             }
             _ => {
-                if self.settings.tab == SettingsTab::Appearance {
-                    return;
-                }
                 if !mods.control
                     && !mods.platform
                     && let Some(ch) = &event.keystroke.key_char
@@ -763,7 +753,7 @@ impl CaretWorkspace {
                         SettingsTab::Paths => SettingsField::PathInput,
                         SettingsTab::Scripts => SettingsField::ScriptName,
                         SettingsTab::Ssh => SettingsField::SshName,
-                        SettingsTab::Appearance => SettingsField::PathInput,
+                        _ => SettingsField::PathInput,
                     };
                     this.settings.message = None;
                     cx.notify();
@@ -835,6 +825,27 @@ impl CaretWorkspace {
                 None,
                 SettingsTab::Appearance,
             ))
+            .child(
+                div()
+                    .px(px(10.0))
+                    .pt(px(10.0))
+                    .pb(px(2.0))
+                    .text_size(px(10.0))
+                    .text_color(self.app_theme().text_dim)
+                    .child("ABOUT"),
+            )
+            .child(nav_item(
+                "cfg-nav-developer",
+                "Developer",
+                None,
+                SettingsTab::Developer,
+            ))
+            .child(nav_item(
+                "cfg-nav-report",
+                "Report an Issue",
+                None,
+                SettingsTab::Report,
+            ))
             .child(div().flex_1())
             .child(
                 div()
@@ -849,6 +860,8 @@ impl CaretWorkspace {
             SettingsTab::Scripts => self.render_scripts_tab(cx).into_any_element(),
             SettingsTab::Ssh => self.render_ssh_tab(cx).into_any_element(),
             SettingsTab::Appearance => self.render_appearance_tab(cx).into_any_element(),
+            SettingsTab::Developer => self.render_developer_tab(cx).into_any_element(),
+            SettingsTab::Report => self.render_report_tab(cx).into_any_element(),
         };
 
         let mut right_pane = div()
@@ -997,7 +1010,7 @@ impl CaretWorkspace {
         }
     }
 
-    fn section_header(&self, title: &'static str, subtitle: String) -> impl IntoElement {
+    pub(crate) fn section_header(&self, title: &'static str, subtitle: String) -> impl IntoElement {
         let t = self.app_theme();
         div()
             .flex()

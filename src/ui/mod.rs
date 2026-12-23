@@ -1,5 +1,6 @@
 //! GPUI views and custom GPU renderer for Caret.
 
+pub mod about;
 pub mod components;
 pub mod element;
 pub mod icons;
